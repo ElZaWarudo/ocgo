@@ -56,6 +56,7 @@ func TestWriteCodexProfile(t *testing.T) {
 		"[model_providers.ocgo-launch]",
 		`name = "OpenCode Go"`,
 		`base_url = "http://127.0.0.1:3456/v1/"`,
+		`env_key = "OPENAI_API_KEY"`,
 		`wire_api = "responses"`,
 	} {
 		if !strings.Contains(content, want) {
@@ -160,6 +161,30 @@ func TestWriteCodexModelCatalog(t *testing.T) {
 	}
 	if got := qwen["supports_search_tool"]; got != true {
 		t.Fatalf("qwen3.7-max supports_search_tool = %v, want true", got)
+	}
+}
+
+func TestCodexHomePathsUseOCGOCodeXHomeOverride(t *testing.T) {
+	dir := t.TempDir()
+	old := os.Getenv("OCGO_CODEX_HOME")
+	if err := os.Setenv("OCGO_CODEX_HOME", dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if old == "" {
+			_ = os.Unsetenv("OCGO_CODEX_HOME")
+			return
+		}
+		_ = os.Setenv("OCGO_CODEX_HOME", old)
+	})
+	if got := codexConfigFile(); got != filepath.Join(dir, "config.toml") {
+		t.Fatalf("codexConfigFile = %q", got)
+	}
+	if got := codexProfileConfigFile(); got != filepath.Join(dir, "ocgo-launch.config.toml") {
+		t.Fatalf("codexProfileConfigFile = %q", got)
+	}
+	if got := codexModelCatalogFile(); got != filepath.Join(dir, "ocgo-models.json") {
+		t.Fatalf("codexModelCatalogFile = %q", got)
 	}
 }
 
@@ -375,6 +400,29 @@ func TestResponsesToChatMapsBuiltInWebToolsForAnthropicModels(t *testing.T) {
 	}
 	if ar.Tools[2].Type != "" || ar.Tools[2].Name != "shell" {
 		t.Fatalf("bad function tool mapping: %+v", ar.Tools[2])
+	}
+}
+
+func TestResponsesToChatSkipsBuiltInWebToolsForUnsupportedAnthropicModels(t *testing.T) {
+	or := responsesToChat(ResponsesRequest{
+		Model: "minimax-m2.7",
+		Input: []byte(`[{"type":"message","role":"user","content":"search the web"}]`),
+		Tools: []ResponseTool{
+			{Type: "web_search_preview"},
+			{Type: "web_search"},
+			{Type: "web_extractor"},
+			{Type: "function", Name: "shell", Parameters: []byte(`{"type":"object"}`)},
+		},
+	})
+	if len(or.AnthropicTools) != 0 {
+		t.Fatalf("unexpected anthropic built-ins for MiniMax: %+v", or.AnthropicTools)
+	}
+	ar := chatToAnthropic(or)
+	if len(ar.Tools) != 1 {
+		t.Fatalf("expected only function tools for MiniMax, got %+v", ar.Tools)
+	}
+	if ar.Tools[0].Name != "shell" {
+		t.Fatalf("bad function tool mapping: %+v", ar.Tools[0])
 	}
 }
 
@@ -815,6 +863,98 @@ func TestConvertedRequestsForwardReasoningEffort(t *testing.T) {
 	}
 }
 
+func TestConvertedRequestsDefaultMaxTokens(t *testing.T) {
+	anthropic := convertRequest(AnthropicRequest{Model: "glm-5.1", Messages: []AMessage{{Role: "user", Content: []byte(`"hello"`)}}})
+	if anthropic.MaxTokens != 4096 {
+		t.Fatalf("anthropic default max tokens = %d, want 4096", anthropic.MaxTokens)
+	}
+	responses := responsesToChat(ResponsesRequest{Model: "glm-5.1", Input: []byte(`"hello"`)})
+	if responses.MaxTokens != 4096 {
+		t.Fatalf("responses default max tokens = %d, want 4096", responses.MaxTokens)
+	}
+}
+
+func TestResponsesToChatNormalizesToolCallArguments(t *testing.T) {
+	out := responsesToChat(ResponsesRequest{
+		Model: "qwen3.7-plus",
+		Input: []byte(`[
+			{"type":"function_call","call_id":"call_1","name":"exec_command","arguments":" { \"cmd\" : \"rtk read README.md\" } "},
+			{"type":"function_call_output","call_id":"call_1","output":"ok"},
+			{"type":"function_call","call_id":"call_2","name":"exec_command","arguments":""},
+			{"type":"function_call_output","call_id":"call_2","output":"ok"}
+		]`),
+	})
+	if len(out.Messages) != 4 {
+		t.Fatalf("expected assistant/tool pairs, got %+v", out.Messages)
+	}
+	if got := out.Messages[0].ToolCalls[0].Function.Arguments; got != `{"cmd":"rtk read README.md"}` {
+		t.Fatalf("first tool call arguments = %q, want compact JSON", got)
+	}
+	if got := out.Messages[2].ToolCalls[0].Function.Arguments; got != `{}` {
+		t.Fatalf("empty tool call arguments = %q, want {}", got)
+	}
+}
+
+func TestResponsesToChatWrapsRawStringToolArgumentsUsingSchema(t *testing.T) {
+	out := responsesToChat(ResponsesRequest{
+		Model: "qwen3.7-plus",
+		Input: []byte(`[
+			{"type":"function_call","call_id":"call_1","name":"exec_command","arguments":"rtk read README.md"},
+			{"type":"function_call_output","call_id":"call_1","output":"ok"}
+		]`),
+		Tools: []ResponseTool{
+			{Type: "function", Name: "exec_command", Parameters: []byte(`{"type":"object","properties":{"cmd":{"type":"string"}}}`)},
+		},
+	})
+	if len(out.Messages) != 2 {
+		t.Fatalf("expected assistant/tool pair, got %+v", out.Messages)
+	}
+	if got := out.Messages[0].ToolCalls[0].Function.Arguments; got != `{"cmd":"rtk read README.md"}` {
+		t.Fatalf("wrapped tool call arguments = %q, want cmd object", got)
+	}
+}
+
+func TestResponsesToChatWrapsUnknownRawStringToolArguments(t *testing.T) {
+	out := responsesToChat(ResponsesRequest{
+		Model: "qwen3.7-plus",
+		Input: []byte(`[
+			{"type":"function_call","call_id":"call_1","name":"unknown_tool","arguments":"plain text args"},
+			{"type":"function_call_output","call_id":"call_1","output":"ok"}
+		]`),
+	})
+	if len(out.Messages) != 2 {
+		t.Fatalf("expected assistant/tool pair, got %+v", out.Messages)
+	}
+	if got := out.Messages[0].ToolCalls[0].Function.Arguments; got != `{"input":"plain text args"}` {
+		t.Fatalf("unknown tool arguments = %q, want generic input object", got)
+	}
+}
+
+func TestResponsesToChatCompactsLargeExecCommandArguments(t *testing.T) {
+	large := strings.Repeat("a", maxToolArgumentStringChars+32)
+	rawArgs, err := json.Marshal(map[string]string{"cmd": large})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := responsesToChat(ResponsesRequest{
+		Model: "qwen3.7-plus",
+		Input: []byte(fmt.Sprintf(`[
+			{"type":"function_call","call_id":"call_1","name":"exec_command","arguments":%q},
+			{"type":"function_call_output","call_id":"call_1","output":"ok"}
+		]`, string(rawArgs))),
+	})
+	if len(out.Messages) != 2 {
+		t.Fatalf("expected assistant/tool pair, got %+v", out.Messages)
+	}
+	got := out.Messages[0].ToolCalls[0].Function.Arguments
+	if !strings.Contains(got, "ocgo omitted previous large tool cmd") {
+		t.Fatalf("large exec_command arguments were not compacted: %q", got)
+	}
+	if strings.Contains(got, large) {
+		t.Fatalf("large exec_command arguments should not be preserved verbatim")
+	}
+}
+
 func TestAnthropicContentPreservesImages(t *testing.T) {
 	messages := contentToOpenAI(AMessage{Role: "user", Content: []byte(`[{"type":"text","text":"what is this?"},{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"abc"}}]`)})
 	if len(messages) != 1 {
@@ -919,6 +1059,30 @@ func TestWriteResponsesResponseIncludesUsage(t *testing.T) {
 	}
 }
 
+func TestWriteResponsesResponseDropsMalformedToolCalls(t *testing.T) {
+	body := strings.NewReader(`{"choices":[{"message":{"content":"","tool_calls":[{"id":"call_bad","type":"function","function":{"name":"exec_command","arguments":"{\"cmd\":\"cat > file"}}]}}]}`)
+	w := httptest.NewRecorder()
+	writeResponsesResponse(w, body, "qwen3.7-plus")
+	var out struct {
+		Output []struct {
+			Type    string `json:"type"`
+			Name    string `json:"name"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"output"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Output) != 1 || out.Output[0].Type != "message" {
+		t.Fatalf("expected warning message only, got %+v", out.Output)
+	}
+	if !strings.Contains(out.Output[0].Content[0].Text, "ocgo dropped a malformed upstream tool call") {
+		t.Fatalf("missing malformed tool warning in %+v", out.Output)
+	}
+}
+
 func TestParseOpenAIStreamChunkReadsUsageOnly(t *testing.T) {
 	chunk := parseOpenAIStreamChunk([]byte(`{"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":4,"total_tokens":12}}`))
 	if !chunk.Usage.Present || chunk.Usage.InputTokens != 8 || chunk.Usage.OutputTokens != 4 || chunk.Usage.TotalTokens != 12 {
@@ -959,6 +1123,23 @@ func TestStreamResponsesIncludesCompletedUsage(t *testing.T) {
 	for _, want := range []string{`event: response.completed`, `"input_tokens":7`, `"output_tokens":3`, `"total_tokens":10`} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestStreamResponsesHandlesLargeSSEChunks(t *testing.T) {
+	large := strings.Repeat("a", 100000)
+	body := strings.NewReader(strings.Join([]string{
+		`data: {"choices":[{"delta":{"content":"` + large + `"}}]}`,
+		`data: [DONE]`,
+		``,
+	}, "\n\n"))
+	w := httptest.NewRecorder()
+	streamResponses(w, body, "kimi-k2.6")
+	out := w.Body.String()
+	for _, want := range []string{`event: response.output_text.done`, `"text":"` + large[:64], large[len(large)-64:] + `"`, `event: response.completed`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in large SSE output", want)
 		}
 	}
 }
@@ -1024,6 +1205,29 @@ func TestStreamResponsesForwardsToolCalls(t *testing.T) {
 	messages := responsesInputToMessages([]byte(`[{"type":"function_call","call_id":"call_abc","name":"shell","arguments":"{\"cmd\":\"pwd\"}"},{"type":"function_call_output","call_id":"call_abc","output":"/tmp"}]`))
 	if messages[0].ReasoningContent != "I should call the tool." {
 		t.Fatalf("missing cached reasoning content: %+v", messages[0])
+	}
+}
+
+func TestStreamResponsesDropsMalformedToolCallsAndEmitsWarning(t *testing.T) {
+	reasoningContentCache.Lock()
+	reasoningContentCache.byCallID = map[string]string{}
+	reasoningContentCache.Unlock()
+	body := strings.NewReader(strings.Join([]string{
+		`data: {"choices":[{"delta":{"reasoning_content":"Need a big edit.","tool_calls":[{"index":0,"id":"call_bad","type":"function","function":{"name":"exec_command","arguments":"{\"cmd\":\"cat > file"}}]}}]}`,
+		`data: [DONE]`,
+		``,
+	}, "\n\n"))
+	w := httptest.NewRecorder()
+	streamResponses(w, body, "qwen3.7-plus")
+	out := w.Body.String()
+	if strings.Contains(out, `"type":"function_call"`) {
+		t.Fatalf("malformed tool call should not be forwarded:\n%s", out)
+	}
+	if !strings.Contains(out, "ocgo dropped a malformed upstream tool call") {
+		t.Fatalf("missing malformed tool warning in:\n%s", out)
+	}
+	if !strings.Contains(out, "event: response.completed") {
+		t.Fatalf("stream should still complete:\n%s", out)
 	}
 }
 
@@ -1138,5 +1342,138 @@ func TestSanitizeRawChatToolMessagesDropsLateToolMessage(t *testing.T) {
 	}
 	if roles[2].Role != "assistant" || roles[2].Content != "done" {
 		t.Fatalf("expected assistant after placeholder, got %+v", roles[2])
+	}
+}
+
+func TestPrepareChatBodyNormalizesAssistantToolCallArguments(t *testing.T) {
+	body, err := prepareChatBody([]byte(`{"model":"qwen3.7-plus","messages":[{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"exec_command","arguments":" { \"cmd\" : \"rtk read README.md\" } "}},{"id":"call_2","type":"function","function":{"name":"exec_command","arguments":""}}]},{"role":"tool","tool_call_id":"call_1","content":"ok"},{"role":"tool","tool_call_id":"call_2","content":"ok"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req struct {
+		Messages []struct {
+			Role      string        `json:"role"`
+			ToolCalls []OAIToolCall `json:"tool_calls"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		t.Fatal(err)
+	}
+	if len(req.Messages) == 0 || len(req.Messages[0].ToolCalls) != 2 {
+		t.Fatalf("missing assistant tool calls in %s", string(body))
+	}
+	if got := req.Messages[0].ToolCalls[0].Function.Arguments; got != `{"cmd":"rtk read README.md"}` {
+		t.Fatalf("first tool call arguments = %q, want compact JSON", got)
+	}
+	if got := req.Messages[0].ToolCalls[1].Function.Arguments; got != `{}` {
+		t.Fatalf("empty tool call arguments = %q, want {}", got)
+	}
+}
+
+func TestPrepareChatBodyWrapsRawStringToolArgumentsUsingSchema(t *testing.T) {
+	body, err := prepareChatBody([]byte(`{
+		"model":"qwen3.7-plus",
+		"tools":[
+			{"type":"function","function":{"name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}},
+			{"type":"function","function":{"name":"Bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}}
+		],
+		"messages":[
+			{"role":"assistant","tool_calls":[
+				{"id":"call_1","type":"function","function":{"name":"exec_command","arguments":"rtk read README.md"}},
+				{"id":"call_2","type":"function","function":{"name":"Bash","arguments":"pwd"}}
+			]},
+			{"role":"tool","tool_call_id":"call_1","content":"ok"},
+			{"role":"tool","tool_call_id":"call_2","content":"ok"}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req struct {
+		Messages []struct {
+			Role      string        `json:"role"`
+			ToolCalls []OAIToolCall `json:"tool_calls"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		t.Fatal(err)
+	}
+	if len(req.Messages) == 0 || len(req.Messages[0].ToolCalls) != 2 {
+		t.Fatalf("missing assistant tool calls in %s", string(body))
+	}
+	if got := req.Messages[0].ToolCalls[0].Function.Arguments; got != `{"cmd":"rtk read README.md"}` {
+		t.Fatalf("exec_command arguments = %q, want cmd object", got)
+	}
+	if got := req.Messages[0].ToolCalls[1].Function.Arguments; got != `{"command":"pwd"}` {
+		t.Fatalf("Bash arguments = %q, want command object", got)
+	}
+}
+
+func TestPrepareChatBodyWrapsUnknownRawStringToolArguments(t *testing.T) {
+	body, err := prepareChatBody([]byte(`{
+		"model":"qwen3.7-plus",
+		"messages":[
+			{"role":"assistant","tool_calls":[
+				{"id":"call_1","type":"function","function":{"name":"unknown_tool","arguments":"plain text args"}}
+			]},
+			{"role":"tool","tool_call_id":"call_1","content":"ok"}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req struct {
+		Messages []struct {
+			Role      string        `json:"role"`
+			ToolCalls []OAIToolCall `json:"tool_calls"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		t.Fatal(err)
+	}
+	if len(req.Messages) == 0 || len(req.Messages[0].ToolCalls) != 1 {
+		t.Fatalf("missing assistant tool calls in %s", string(body))
+	}
+	if got := req.Messages[0].ToolCalls[0].Function.Arguments; got != `{"input":"plain text args"}` {
+		t.Fatalf("unknown tool arguments = %q, want generic input object", got)
+	}
+}
+
+func TestPrepareChatBodyCompactsLargeExecCommandArguments(t *testing.T) {
+	large := strings.Repeat("a", maxToolArgumentStringChars+32)
+	rawArgs, err := json.Marshal(map[string]string{"cmd": large})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := prepareChatBody([]byte(fmt.Sprintf(`{
+		"model":"qwen3.7-plus",
+		"messages":[
+			{"role":"assistant","tool_calls":[
+				{"id":"call_1","type":"function","function":{"name":"exec_command","arguments":%q}}
+			]},
+			{"role":"tool","tool_call_id":"call_1","content":"ok"}
+		]
+	}`, string(rawArgs))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req struct {
+		Messages []struct {
+			Role      string        `json:"role"`
+			ToolCalls []OAIToolCall `json:"tool_calls"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		t.Fatal(err)
+	}
+	if len(req.Messages) == 0 || len(req.Messages[0].ToolCalls) != 1 {
+		t.Fatalf("missing assistant tool calls in %s", string(body))
+	}
+	got := req.Messages[0].ToolCalls[0].Function.Arguments
+	if !strings.Contains(got, "ocgo omitted previous large tool cmd") {
+		t.Fatalf("large exec_command arguments were not compacted: %q", got)
+	}
+	if strings.Contains(got, large) {
+		t.Fatalf("large exec_command arguments should not be preserved verbatim")
 	}
 }
