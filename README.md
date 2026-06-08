@@ -184,7 +184,7 @@ When launching Claude, `ocgo` prints the active mapping and exports Claude's def
 
 #### Codex mapping
 
-Codex is different: `ocgo` can already provide a model catalog to Codex through `~/.codex/ocgo-models.json`, so OpenCode Go models can appear directly in Codex's model selection UI.
+Codex is different: `ocgo` provides a model catalog to Codex through its own isolated `CODEX_HOME` under `~/.config/ocgo/codex-home/ocgo-models.json`, so OpenCode Go models can appear directly in Codex's model selection UI without modifying your main `~/.codex`.
 
 For Codex, mappings are mostly useful for compatibility with prompts, scripts, tools, or existing config that still request original Codex/OpenAI model names. For example:
 
@@ -262,18 +262,18 @@ Configure Codex without launching it:
 ocgo launch codex --config
 ```
 
-When `ocgo launch codex` runs, it writes or updates the `ocgo-launch` Codex profile. For newer Codex versions it writes `~/.codex/ocgo-launch.config.toml`; for compatibility with older Codex versions it also writes legacy profile sections in `~/.codex/config.toml`:
+When `ocgo launch codex` runs, it writes or updates the `ocgo-launch` Codex profile inside an isolated `CODEX_HOME` at `~/.config/ocgo/codex-home`. This keeps your normal Codex login and `~/.codex` config untouched:
 
 ```toml
-[profiles.ocgo-launch]
 openai_base_url = "http://127.0.0.1:3456/v1/"
 forced_login_method = "api"
 model_provider = "ocgo-launch"
-model_catalog_json = "/Users/you/.codex/ocgo-models.json"
+model_catalog_json = "/Users/you/.config/ocgo/codex-home/ocgo-models.json"
 
 [model_providers.ocgo-launch]
 name = "OpenCode Go"
 base_url = "http://127.0.0.1:3456/v1/"
+env_key = "OPENAI_API_KEY"
 wire_api = "responses"
 ```
 
@@ -283,9 +283,9 @@ It then launches:
 codex --profile ocgo-launch -m <model>
 ```
 
-The Codex process receives `OPENAI_API_KEY=ocgo`; the local proxy injects your real OpenCode Go API key upstream. `ocgo` also writes `~/.codex/ocgo-models.json` so Codex has metadata for OpenCode Go model IDs such as `deepseek-v4-pro`.
+The Codex process receives `OPENAI_API_KEY=ocgo` and `CODEX_HOME=~/.config/ocgo/codex-home`; the local proxy injects your real OpenCode Go API key upstream. `ocgo` also writes `~/.config/ocgo/codex-home/ocgo-models.json` so Codex has metadata for OpenCode Go model IDs such as `deepseek-v4-pro`.
 
-Codex model names can be routed through `ocgo mapping codex`. Mapped Codex aliases are included in the generated `~/.codex/ocgo-models.json` catalog so they can appear alongside OpenCode Go models.
+Codex model names can be routed through `ocgo mapping codex`. Mapped Codex aliases are included in the generated `~/.config/ocgo/codex-home/ocgo-models.json` catalog so they can appear alongside OpenCode Go models.
 
 ## Proxy commands
 

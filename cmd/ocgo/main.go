@@ -29,6 +29,9 @@ const (
 	openAIURL                          = "https://opencode.ai/zen/go/v1/chat/completions"
 	codexProfileName                   = "ocgo-launch"
 	maxAnthropicToolResultContentChars = 120000
+	maxSSEScanTokenSize                = 1024 * 1024
+	maxToolArgumentStringChars         = 8192
+	maxToolArgumentPreviewChars        = 160
 )
 
 var version = "dev"
@@ -816,7 +819,7 @@ func launchCmd() *cobra.Command {
 		}
 		c := exec.Command(bin, codexArgs...)
 		c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
-		c.Env = append(os.Environ(), "OPENAI_API_KEY=ocgo")
+		c.Env = append(os.Environ(), "OPENAI_API_KEY=ocgo", "CODEX_HOME="+codexHomeDir())
 		if mappings, err := loadModelMappings(); err == nil {
 			printLaunchMapping("codex", mappings["codex"])
 		}
@@ -1291,6 +1294,9 @@ func prepareChatBody(body []byte) ([]byte, error) {
 		return body, nil
 	}
 	changed := requestStreamingUsage(req)
+	if normalizeRawChatToolCallArguments(req) {
+		changed = true
+	}
 	if applyRawChatReasoningEffort(req) {
 		changed = true
 	}
@@ -1489,12 +1495,16 @@ func stripRawChatImageDetails(req map[string]any) bool {
 func convertRequest(ar AnthropicRequest) OAIRequest {
 	model := resolveToolModel("claude", ar.Model)
 	out := OAIRequest{Model: model, Stream: ar.Stream, StreamOptions: streamUsageOptions(ar.Stream), MaxTokens: ar.MaxTokens, Temperature: ar.Temperature, TopP: ar.TopP, ReasoningEffort: downstreamReasoningEffort(ar.Reasoning, ar.Thinking, ar.OutputConfig, ar.ReasoningEffort, ar.Effort, ar.Level, ar.Depth)}
+	if out.MaxTokens == 0 {
+		out.MaxTokens = 4096
+	}
 	if sys := systemText(ar.System); sys != "" {
 		out.Messages = append(out.Messages, OAIMessage{Role: "system", Content: sys})
 	}
 	for _, m := range ar.Messages {
 		out.Messages = append(out.Messages, contentToOpenAI(m)...)
 	}
+	normalizeOAIToolCallArguments(out.Messages, anthropicToolStringArgKeys(ar.Tools))
 	for _, t := range ar.Tools {
 		if strings.TrimSpace(t.Name) != "" {
 			out.Tools = append(out.Tools, OAITool{Type: "function", Function: OAIFunction{Name: t.Name, Description: t.Description, Parameters: toolParametersOrDefault(t.InputSchema)}})
@@ -1506,12 +1516,16 @@ func convertRequest(ar AnthropicRequest) OAIRequest {
 func responsesToChat(rr ResponsesRequest) OAIRequest {
 	model := resolveToolModel("codex", rr.Model)
 	out := OAIRequest{Model: model, Stream: rr.Stream, StreamOptions: streamUsageOptions(rr.Stream), MaxTokens: rr.MaxTokens, Temperature: rr.Temperature, TopP: rr.TopP, ReasoningEffort: downstreamReasoningEffort(rr.Reasoning, rr.Thinking, rr.OutputConfig, rr.ReasoningEffort, rr.Effort, rr.Level, rr.Depth)}
+	if out.MaxTokens == 0 {
+		out.MaxTokens = 4096
+	}
 	if rr.Instructions != "" {
 		out.Messages = append(out.Messages, OAIMessage{Role: "system", Content: rr.Instructions})
 	}
 	out.Messages = append(out.Messages, sanitizeOAIToolMessages(responsesInputToMessages(rr.Input))...)
+	normalizeOAIToolCallArguments(out.Messages, responseToolStringArgKeys(rr.Tools))
 	for _, t := range rr.Tools {
-		if tool, ok := responseBuiltinToolToAnthropic(t); ok {
+		if tool, ok := responseBuiltinToolToAnthropic(model, t); ok {
 			out.AnthropicTools = appendUniqueAnthropicTool(out.AnthropicTools, tool)
 			continue
 		}
@@ -1522,12 +1536,18 @@ func responsesToChat(rr ResponsesRequest) OAIRequest {
 	return out
 }
 
-func responseBuiltinToolToAnthropic(t ResponseTool) (ATool, bool) {
+func responseBuiltinToolToAnthropic(model string, t ResponseTool) (ATool, bool) {
 	switch strings.ToLower(strings.TrimSpace(t.Type)) {
 	case "web_search", "web_search_2025_08_26", "web_search_preview", "web_search_preview_2025_03_11":
+		if !modelMetadata(model).SupportsSearchTool {
+			return ATool{}, false
+		}
 		tool := ATool{Type: "web_search_20250305", Name: "web_search", UserLocation: t.UserLocation}
 		return tool, true
 	case "web_fetch", "web_extractor":
+		if !modelMetadata(model).SupportsSearchTool {
+			return ATool{}, false
+		}
 		return ATool{Type: "web_fetch_20250910", Name: "web_fetch"}, true
 	default:
 		return ATool{}, false
@@ -1739,6 +1759,232 @@ func streamUsageOptions(streaming bool) *OAIStreamOptions {
 		return nil
 	}
 	return &OAIStreamOptions{IncludeUsage: true}
+}
+
+func normalizeToolCallArguments(raw, key string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "{}"
+	}
+	var parsed any
+	if json.Unmarshal([]byte(trimmed), &parsed) != nil {
+		fallbackKey := key
+		if fallbackKey == "" {
+			// Some upstream providers reject historical tool calls unless
+			// function.arguments is valid JSON, even when the original tool used
+			// freeform text. Preserve the text under a generic key instead of
+			// forwarding raw, invalid JSON.
+			fallbackKey = "input"
+		}
+		b, err := json.Marshal(map[string]string{fallbackKey: compactLargeToolString(fallbackKey, raw)})
+		if err == nil {
+			return string(b)
+		}
+		return trimmed
+	}
+	parsed = compactToolArgumentPayload(parsed)
+	b, err := json.Marshal(parsed)
+	if err != nil {
+		return trimmed
+	}
+	return string(b)
+}
+
+func compactToolArgumentPayload(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for key, value := range t {
+			if s, ok := value.(string); ok {
+				out[key] = compactLargeToolString(key, s)
+				continue
+			}
+			out[key] = value
+		}
+		return out
+	case string:
+		return compactLargeToolString("", t)
+	default:
+		return v
+	}
+}
+
+func compactLargeToolString(key, value string) string {
+	if !shouldCompactToolString(key, value) {
+		return value
+	}
+	preview := strings.ReplaceAll(value, "\r", " ")
+	preview = strings.ReplaceAll(preview, "\n", " ")
+	preview = strings.Join(strings.Fields(preview), " ")
+	if len(preview) > maxToolArgumentPreviewChars {
+		preview = preview[:maxToolArgumentPreviewChars] + "..."
+	}
+	label := "input"
+	if strings.TrimSpace(key) != "" {
+		label = key
+	}
+	return fmt.Sprintf("ocgo omitted previous large tool %s (%d chars): %s", label, len(value), preview)
+}
+
+func shouldCompactToolString(key, value string) bool {
+	if len(value) <= maxToolArgumentStringChars {
+		return false
+	}
+	switch strings.TrimSpace(key) {
+	case "", "cmd", "command", "patch", "chars", "content", "input", "text":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeOAIToolCallArguments(messages []OAIMessage, stringArgKeys map[string]string) {
+	for i := range messages {
+		for j := range messages[i].ToolCalls {
+			name := strings.TrimSpace(messages[i].ToolCalls[j].Function.Name)
+			messages[i].ToolCalls[j].Function.Arguments = normalizeToolCallArguments(messages[i].ToolCalls[j].Function.Arguments, stringArgKeyForTool(name, stringArgKeys))
+		}
+	}
+}
+
+func normalizeRawChatToolCallArguments(req map[string]any) bool {
+	stringArgKeys := rawChatToolStringArgKeys(req)
+	messages, ok := req["messages"].([]any)
+	if !ok {
+		return false
+	}
+	changed := false
+	for _, rawMessage := range messages {
+		msg, ok := rawMessage.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := msg["role"].(string)
+		if role != "assistant" {
+			continue
+		}
+		toolCalls, ok := msg["tool_calls"].([]any)
+		if !ok {
+			continue
+		}
+		for _, rawCall := range toolCalls {
+			call, ok := rawCall.(map[string]any)
+			if !ok {
+				continue
+			}
+			fn, ok := call["function"].(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := fn["name"].(string)
+			args, _ := fn["arguments"].(string)
+			normalized := normalizeToolCallArguments(args, stringArgKeyForTool(name, stringArgKeys))
+			if normalized == args {
+				continue
+			}
+			fn["arguments"] = normalized
+			changed = true
+		}
+	}
+	return changed
+}
+
+func rawChatToolStringArgKeys(req map[string]any) map[string]string {
+	out := map[string]string{}
+	tools, _ := req["tools"].([]any)
+	for _, rawTool := range tools {
+		tool, ok := rawTool.(map[string]any)
+		if !ok {
+			continue
+		}
+		fn, ok := tool["function"].(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := fn["name"].(string)
+		parameters, _ := fn["parameters"].(map[string]any)
+		if key := singleStringPropertyName(parameters); key != "" {
+			out[strings.TrimSpace(name)] = key
+		}
+	}
+	return out
+}
+
+func responseToolStringArgKeys(tools []ResponseTool) map[string]string {
+	out := map[string]string{}
+	for _, tool := range tools {
+		if strings.TrimSpace(tool.Name) == "" {
+			continue
+		}
+		var schema map[string]any
+		if json.Unmarshal(tool.Parameters, &schema) == nil {
+			if key := singleStringPropertyName(schema); key != "" {
+				out[strings.TrimSpace(tool.Name)] = key
+			}
+		}
+	}
+	return out
+}
+
+func anthropicToolStringArgKeys(tools []ATool) map[string]string {
+	out := map[string]string{}
+	for _, tool := range tools {
+		if strings.TrimSpace(tool.Name) == "" {
+			continue
+		}
+		var schema map[string]any
+		if json.Unmarshal(tool.InputSchema, &schema) == nil {
+			if key := singleStringPropertyName(schema); key != "" {
+				out[strings.TrimSpace(tool.Name)] = key
+			}
+		}
+	}
+	return out
+}
+
+func singleStringPropertyName(schema map[string]any) string {
+	if len(schema) == 0 {
+		return ""
+	}
+	typ, _ := schema["type"].(string)
+	if typ != "" && typ != "object" {
+		return ""
+	}
+	properties, _ := schema["properties"].(map[string]any)
+	if len(properties) != 1 {
+		return ""
+	}
+	for name, rawProp := range properties {
+		prop, ok := rawProp.(map[string]any)
+		if !ok {
+			return ""
+		}
+		propType, _ := prop["type"].(string)
+		if propType != "string" {
+			return ""
+		}
+		return name
+	}
+	return ""
+}
+
+func stringArgKeyForTool(name string, schemaKeys map[string]string) string {
+	name = strings.TrimSpace(name)
+	if key := schemaKeys[name]; key != "" {
+		return key
+	}
+	switch name {
+	case "exec_command", "shell":
+		return "cmd"
+	case "Bash", "shell_command":
+		return "command"
+	case "write_stdin":
+		return "chars"
+	case "apply_patch":
+		return "patch"
+	default:
+		return ""
+	}
 }
 
 func requestHasImages(or OAIRequest) bool {
@@ -2410,7 +2656,7 @@ func streamAnthropic(w http.ResponseWriter, body io.Reader, model string) {
 	var tools []streamedResponseToolCall
 	var reasoning strings.Builder
 	usage := tokenUsage{}
-	s := bufio.NewScanner(body)
+	s := newSSEScanner(body)
 	for s.Scan() {
 		line := strings.TrimSpace(s.Text())
 		if !strings.HasPrefix(line, "data:") {
@@ -2579,11 +2825,19 @@ func writeChatCompletionsResponseFromAnthropic(w http.ResponseWriter, body io.Re
 
 func writeResponsesResponseFromAnthropic(w http.ResponseWriter, body io.Reader, model string) {
 	parsed := parseAnthropicResponse(body)
+	validToolCalls, invalidToolCalls := canonicalizeRecordedToolCalls(parsed.ToolCalls)
+	if warning := malformedToolCallWarning(invalidToolCalls); warning != "" {
+		if parsed.Text != "" {
+			parsed.Text += "\n\n" + warning
+		} else {
+			parsed.Text = warning
+		}
+	}
 	var output []any
-	if parsed.Text != "" || len(parsed.ToolCalls) == 0 {
+	if parsed.Text != "" || len(validToolCalls) == 0 {
 		output = append(output, map[string]any{"id": "msg_ocgo", "type": "message", "role": "assistant", "content": []map[string]string{{"type": "output_text", "text": parsed.Text}}})
 	}
-	for _, call := range parsed.ToolCalls {
+	for _, call := range validToolCalls {
 		output = append(output, map[string]any{"id": call.ID, "type": "function_call", "call_id": call.ID, "name": call.Function.Name, "arguments": call.Function.Arguments})
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -2686,13 +2940,7 @@ func streamResponsesFromAnthropic(w http.ResponseWriter, body io.Reader, model s
 			block, _ := v["content_block"].(map[string]any)
 			switch blockType, _ := block["type"].(string); blockType {
 			case "text":
-				if !messageStarted {
-					messageStarted = true
-					messageOutputIndex = nextOutputIndex
-					nextOutputIndex++
-					writeResponseEvent(w, "response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": messageOutputIndex, "item": map[string]any{"id": "msg_ocgo", "type": "message", "role": "assistant", "content": []any{}}})
-					writeResponseEvent(w, "response.content_part.added", map[string]any{"type": "response.content_part.added", "item_id": "msg_ocgo", "output_index": messageOutputIndex, "content_index": 0, "part": map[string]any{"type": "output_text", "text": ""}})
-				}
+				ensureResponseMessageStarted(w, &messageStarted, &messageOutputIndex, &nextOutputIndex)
 			case "tool_use":
 				callID, _ := block["id"].(string)
 				name, _ := block["name"].(string)
@@ -2704,7 +2952,6 @@ func streamResponsesFromAnthropic(w http.ResponseWriter, body io.Reader, model s
 				outputIndex := nextOutputIndex
 				nextOutputIndex++
 				tools = append(tools, streamedResponseToolCall{OutputIndex: outputIndex, Call: OAIToolCall{ID: callID, Type: "function", Function: OAICallFunction{Name: name}}})
-				writeResponseEvent(w, "response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": outputIndex, "item": map[string]any{"id": callID, "type": "function_call", "call_id": callID, "name": name, "arguments": ""}})
 			}
 		case "content_block_delta":
 			idx := intFromAny(v["index"])
@@ -2712,13 +2959,7 @@ func streamResponsesFromAnthropic(w http.ResponseWriter, body io.Reader, model s
 			switch deltaType, _ := delta["type"].(string); deltaType {
 			case "text_delta":
 				if part, _ := delta["text"].(string); part != "" {
-					if !messageStarted {
-						messageStarted = true
-						messageOutputIndex = nextOutputIndex
-						nextOutputIndex++
-						writeResponseEvent(w, "response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": messageOutputIndex, "item": map[string]any{"id": "msg_ocgo", "type": "message", "role": "assistant", "content": []any{}}})
-						writeResponseEvent(w, "response.content_part.added", map[string]any{"type": "response.content_part.added", "item_id": "msg_ocgo", "output_index": messageOutputIndex, "content_index": 0, "part": map[string]any{"type": "output_text", "text": ""}})
-					}
+					ensureResponseMessageStarted(w, &messageStarted, &messageOutputIndex, &nextOutputIndex)
 					text.WriteString(part)
 					writeResponseEvent(w, "response.output_text.delta", map[string]any{"type": "response.output_text.delta", "item_id": "msg_ocgo", "output_index": messageOutputIndex, "content_index": 0, "delta": part})
 				}
@@ -2727,7 +2968,6 @@ func streamResponsesFromAnthropic(w http.ResponseWriter, body io.Reader, model s
 				if ok {
 					part, _ := delta["partial_json"].(string)
 					tools[toolPos].Call.Function.Arguments += part
-					writeResponseEvent(w, "response.function_call_arguments.delta", map[string]any{"type": "response.function_call_arguments.delta", "item_id": tools[toolPos].Call.ID, "output_index": tools[toolPos].OutputIndex, "delta": part})
 				}
 			}
 		case "message_delta":
@@ -2740,14 +2980,25 @@ func streamResponsesFromAnthropic(w http.ResponseWriter, body io.Reader, model s
 		}
 		return true
 	})
+	validTools, invalidToolCalls := canonicalizeStreamedToolCalls(tools)
+	if warning := malformedToolCallWarning(invalidToolCalls); warning != "" {
+		ensureResponseMessageStarted(w, &messageStarted, &messageOutputIndex, &nextOutputIndex)
+		text.WriteString(warning)
+		writeResponseEvent(w, "response.output_text.delta", map[string]any{"type": "response.output_text.delta", "item_id": "msg_ocgo", "output_index": messageOutputIndex, "content_index": 0, "delta": warning})
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
 	var output []any
 	if messageStarted {
 		writeResponseEvent(w, "response.output_text.done", map[string]any{"type": "response.output_text.done", "item_id": "msg_ocgo", "output_index": messageOutputIndex, "content_index": 0, "text": text.String()})
 		writeResponseEvent(w, "response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": messageOutputIndex, "item": map[string]any{"id": "msg_ocgo", "type": "message", "role": "assistant", "content": []map[string]string{{"type": "output_text", "text": text.String()}}}})
 		output = append(output, map[string]any{"id": "msg_ocgo", "type": "message", "role": "assistant", "content": []map[string]string{{"type": "output_text", "text": text.String()}}})
 	}
-	for _, tool := range tools {
+	for _, tool := range validTools {
 		call := tool.Call
+		writeResponseEvent(w, "response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": tool.OutputIndex, "item": map[string]any{"id": call.ID, "type": "function_call", "call_id": call.ID, "name": call.Function.Name, "arguments": ""}})
+		writeResponseEvent(w, "response.function_call_arguments.delta", map[string]any{"type": "response.function_call_arguments.delta", "item_id": call.ID, "output_index": tool.OutputIndex, "delta": call.Function.Arguments})
 		item := map[string]any{"id": call.ID, "type": "function_call", "call_id": call.ID, "name": call.Function.Name, "arguments": call.Function.Arguments}
 		writeResponseEvent(w, "response.function_call_arguments.done", map[string]any{"type": "response.function_call_arguments.done", "item_id": call.ID, "output_index": tool.OutputIndex, "arguments": call.Function.Arguments})
 		writeResponseEvent(w, "response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": tool.OutputIndex, "item": item})
@@ -2757,7 +3008,7 @@ func streamResponsesFromAnthropic(w http.ResponseWriter, body io.Reader, model s
 }
 
 func readSSE(body io.Reader, handle func(event string, data []byte) bool) {
-	s := bufio.NewScanner(body)
+	s := newSSEScanner(body)
 	var event string
 	var data []string
 	flush := func() bool {
@@ -2791,6 +3042,93 @@ func readSSE(body io.Reader, handle func(event string, data []byte) bool) {
 	_ = flush()
 }
 
+func newSSEScanner(body io.Reader) *bufio.Scanner {
+	s := bufio.NewScanner(body)
+	s.Buffer(make([]byte, 0, 64*1024), maxSSEScanTokenSize)
+	return s
+}
+
+type malformedToolCall struct {
+	Tool streamedResponseToolCall
+	Err  error
+}
+
+func canonicalizeRecordedToolCalls(calls []OAIToolCall) ([]OAIToolCall, []string) {
+	valid := make([]OAIToolCall, 0, len(calls))
+	var invalidNames []string
+	for _, call := range calls {
+		trimmed := strings.TrimSpace(call.Function.Arguments)
+		if trimmed == "" {
+			call.Function.Arguments = "{}"
+			valid = append(valid, call)
+			continue
+		}
+		var parsed any
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+			invalidNames = append(invalidNames, strings.TrimSpace(call.Function.Name))
+			continue
+		}
+		b, err := json.Marshal(parsed)
+		if err != nil {
+			invalidNames = append(invalidNames, strings.TrimSpace(call.Function.Name))
+			continue
+		}
+		call.Function.Arguments = string(b)
+		valid = append(valid, call)
+	}
+	return valid, invalidNames
+}
+
+func canonicalizeStreamedToolCalls(tools []streamedResponseToolCall) ([]streamedResponseToolCall, []string) {
+	valid := make([]streamedResponseToolCall, 0, len(tools))
+	var invalidNames []string
+	for _, tool := range tools {
+		calls, invalid := canonicalizeRecordedToolCalls([]OAIToolCall{tool.Call})
+		if len(invalid) > 0 || len(calls) == 0 {
+			invalidNames = append(invalidNames, invalid...)
+			continue
+		}
+		tool.Call = calls[0]
+		valid = append(valid, tool)
+	}
+	return valid, invalidNames
+}
+
+func malformedToolCallWarning(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	unique := make([]string, 0, len(names))
+	seen := map[string]bool{}
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			name = "unknown tool"
+		}
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		unique = append(unique, name)
+	}
+	label := unique[0]
+	if len(unique) > 1 {
+		label = fmt.Sprintf("%s and %d more tool calls", unique[0], len(unique)-1)
+	}
+	return fmt.Sprintf("ocgo dropped a malformed upstream tool call (%s): function.arguments was incomplete JSON. Retry with a smaller edit or apply_patch.", label)
+}
+
+func ensureResponseMessageStarted(w io.Writer, messageStarted *bool, messageOutputIndex *int, nextOutputIndex *int) {
+	if *messageStarted {
+		return
+	}
+	*messageStarted = true
+	*messageOutputIndex = *nextOutputIndex
+	*nextOutputIndex++
+	writeResponseEvent(w, "response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": *messageOutputIndex, "item": map[string]any{"id": "msg_ocgo", "type": "message", "role": "assistant", "content": []any{}}})
+	writeResponseEvent(w, "response.content_part.added", map[string]any{"type": "response.content_part.added", "item_id": "msg_ocgo", "output_index": *messageOutputIndex, "content_index": 0, "part": map[string]any{"type": "output_text", "text": ""}})
+}
+
 func streamResponses(w http.ResponseWriter, body io.Reader, model string) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	flusher, _ := w.(http.Flusher)
@@ -2808,7 +3146,7 @@ func streamResponses(w http.ResponseWriter, body io.Reader, model string) {
 	usage := tokenUsage{}
 	toolIndexes := map[int]int{}
 	var tools []streamedResponseToolCall
-	s := bufio.NewScanner(body)
+	s := newSSEScanner(body)
 	for s.Scan() {
 		line := strings.TrimSpace(s.Text())
 		if !strings.HasPrefix(line, "data:") {
@@ -2826,13 +3164,7 @@ func streamResponses(w http.ResponseWriter, body io.Reader, model string) {
 			reasoning.WriteString(chunk.ReasoningContent)
 		}
 		if chunk.Content != "" {
-			if !messageStarted {
-				messageStarted = true
-				messageOutputIndex = nextOutputIndex
-				nextOutputIndex++
-				writeResponseEvent(w, "response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": messageOutputIndex, "item": map[string]any{"id": "msg_ocgo", "type": "message", "role": "assistant", "content": []any{}}})
-				writeResponseEvent(w, "response.content_part.added", map[string]any{"type": "response.content_part.added", "item_id": "msg_ocgo", "output_index": messageOutputIndex, "content_index": 0, "part": map[string]any{"type": "output_text", "text": ""}})
-			}
+			ensureResponseMessageStarted(w, &messageStarted, &messageOutputIndex, &nextOutputIndex)
 			text.WriteString(chunk.Content)
 			writeResponseEvent(w, "response.output_text.delta", map[string]any{"type": "response.output_text.delta", "item_id": "msg_ocgo", "output_index": messageOutputIndex, "content_index": 0, "delta": chunk.Content})
 			if flusher != nil {
@@ -2851,7 +3183,6 @@ func streamResponses(w http.ResponseWriter, body io.Reader, model string) {
 				outputIndex := nextOutputIndex
 				nextOutputIndex++
 				tools = append(tools, streamedResponseToolCall{OutputIndex: outputIndex, Call: OAIToolCall{ID: callID, Type: "function", Function: OAICallFunction{Name: tc.Name}}})
-				writeResponseEvent(w, "response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": outputIndex, "item": map[string]any{"id": callID, "type": "function_call", "call_id": callID, "name": tc.Name, "arguments": ""}})
 			}
 			if tc.ID != "" {
 				tools[toolPos].Call.ID = tc.ID
@@ -2861,7 +3192,6 @@ func streamResponses(w http.ResponseWriter, body io.Reader, model string) {
 			}
 			if tc.Arguments != "" {
 				tools[toolPos].Call.Function.Arguments += tc.Arguments
-				writeResponseEvent(w, "response.function_call_arguments.delta", map[string]any{"type": "response.function_call_arguments.delta", "item_id": tools[toolPos].Call.ID, "output_index": tools[toolPos].OutputIndex, "delta": tc.Arguments})
 			}
 			if flusher != nil {
 				flusher.Flush()
@@ -2869,10 +3199,19 @@ func streamResponses(w http.ResponseWriter, body io.Reader, model string) {
 		}
 	}
 	var toolCalls []OAIToolCall
-	for _, tool := range tools {
+	validTools, invalidToolCalls := canonicalizeStreamedToolCalls(tools)
+	for _, tool := range validTools {
 		toolCalls = append(toolCalls, tool.Call)
 	}
 	cacheReasoningContent(toolCalls, reasoning.String())
+	if warning := malformedToolCallWarning(invalidToolCalls); warning != "" {
+		ensureResponseMessageStarted(w, &messageStarted, &messageOutputIndex, &nextOutputIndex)
+		text.WriteString(warning)
+		writeResponseEvent(w, "response.output_text.delta", map[string]any{"type": "response.output_text.delta", "item_id": "msg_ocgo", "output_index": messageOutputIndex, "content_index": 0, "delta": warning})
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
 	if messageStarted && !messageDone {
 		messageDone = true
 		writeResponseEvent(w, "response.output_text.done", map[string]any{"type": "response.output_text.done", "item_id": "msg_ocgo", "output_index": messageOutputIndex, "content_index": 0, "text": text.String()})
@@ -2882,8 +3221,10 @@ func streamResponses(w http.ResponseWriter, body io.Reader, model string) {
 	if messageStarted {
 		output = append(output, map[string]any{"id": "msg_ocgo", "type": "message", "role": "assistant", "content": []map[string]string{{"type": "output_text", "text": text.String()}}})
 	}
-	for _, tool := range tools {
+	for _, tool := range validTools {
 		call := tool.Call
+		writeResponseEvent(w, "response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": tool.OutputIndex, "item": map[string]any{"id": call.ID, "type": "function_call", "call_id": call.ID, "name": call.Function.Name, "arguments": ""}})
+		writeResponseEvent(w, "response.function_call_arguments.delta", map[string]any{"type": "response.function_call_arguments.delta", "item_id": call.ID, "output_index": tool.OutputIndex, "delta": call.Function.Arguments})
 		item := map[string]any{"id": call.ID, "type": "function_call", "call_id": call.ID, "name": call.Function.Name, "arguments": call.Function.Arguments}
 		writeResponseEvent(w, "response.function_call_arguments.done", map[string]any{"type": "response.function_call_arguments.done", "item_id": call.ID, "output_index": tool.OutputIndex, "arguments": call.Function.Arguments})
 		writeResponseEvent(w, "response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": tool.OutputIndex, "item": item})
@@ -2965,8 +3306,16 @@ func writeResponsesResponse(w http.ResponseWriter, body io.Reader, model string)
 	if len(v.Choices) > 0 {
 		text = v.Choices[0].Message.Content
 		if len(v.Choices[0].Message.ToolCalls) > 0 {
-			cacheReasoningContent(v.Choices[0].Message.ToolCalls, v.Choices[0].Message.ReasoningContent)
-			for _, call := range v.Choices[0].Message.ToolCalls {
+			validToolCalls, invalidToolCalls := canonicalizeRecordedToolCalls(v.Choices[0].Message.ToolCalls)
+			cacheReasoningContent(validToolCalls, v.Choices[0].Message.ReasoningContent)
+			if warning := malformedToolCallWarning(invalidToolCalls); warning != "" {
+				if text != "" {
+					text += "\n\n" + warning
+				} else {
+					text = warning
+				}
+			}
+			for _, call := range validToolCalls {
 				output = append(output, map[string]any{"id": call.ID, "type": "function_call", "call_id": call.ID, "name": call.Function.Name, "arguments": call.Function.Arguments})
 			}
 		}
@@ -3076,19 +3425,23 @@ func pidFile() string    { return filepath.Join(configDir(), "ocgo.pid") }
 
 var modelMappingFile = func() string { return filepath.Join(configDir(), "model-mapping.json") }
 
+func codexHomeDir() string {
+	if home := strings.TrimSpace(os.Getenv("OCGO_CODEX_HOME")); home != "" {
+		return home
+	}
+	return filepath.Join(configDir(), "codex-home")
+}
+
 func codexConfigFile() string {
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".codex", "config.toml")
+	return filepath.Join(codexHomeDir(), "config.toml")
 }
 
 func codexProfileConfigFile() string {
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".codex", codexProfileName+".config.toml")
+	return filepath.Join(codexHomeDir(), codexProfileName+".config.toml")
 }
 
 func codexModelCatalogFile() string {
-	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".codex", "ocgo-models.json")
+	return filepath.Join(codexHomeDir(), "ocgo-models.json")
 }
 
 func ensureCodexConfig(base string) error {
@@ -3116,6 +3469,7 @@ func writeCodexProfile(path, baseURL string) error {
 		fmt.Sprintf("[model_providers.%s]", codexProfileName),
 		`name = "OpenCode Go"`,
 		fmt.Sprintf("base_url = %q", baseURL),
+		`env_key = "OPENAI_API_KEY"`,
 		`wire_api = "responses"`,
 		"",
 	}, "\n")
