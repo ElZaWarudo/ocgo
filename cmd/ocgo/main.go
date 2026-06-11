@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -26,12 +29,14 @@ const (
 	appName                            = "ocgo"
 	defaultHost                        = "127.0.0.1"
 	defaultPort                        = 3456
+	defaultMaxOutputTokens             = 16384
 	openAIURL                          = "https://opencode.ai/zen/go/v1/chat/completions"
 	codexProfileName                   = "ocgo-launch"
 	maxAnthropicToolResultContentChars = 120000
 	maxSSEScanTokenSize                = 1024 * 1024
 	maxToolArgumentStringChars         = 8192
 	maxToolArgumentPreviewChars        = 160
+	responseStreamRetryLimit           = 1
 )
 
 var version = "dev"
@@ -119,6 +124,7 @@ func (f *lazyFetcher[T]) refresh() {
 var (
 	remoteModels   = newLazyFetcher(fetchRemoteModels)
 	officialModels = newLazyFetcher(fetchOfficialModels)
+	codexTemplate  = newLazyFetcher(loadCodexModelTemplate)
 )
 
 type Config struct {
@@ -162,16 +168,18 @@ type ATool struct {
 }
 
 type OAIRequest struct {
-	Model           string            `json:"model"`
-	Messages        []OAIMessage      `json:"messages"`
-	Stream          bool              `json:"stream,omitempty"`
-	StreamOptions   *OAIStreamOptions `json:"stream_options,omitempty"`
-	MaxTokens       int               `json:"max_tokens,omitempty"`
-	Temperature     *float64          `json:"temperature,omitempty"`
-	TopP            *float64          `json:"top_p,omitempty"`
-	Tools           []OAITool         `json:"tools,omitempty"`
-	ReasoningEffort string            `json:"reasoning_effort,omitempty"`
-	AnthropicTools  []ATool           `json:"-"`
+	Model               string                       `json:"model"`
+	Messages            []OAIMessage                 `json:"messages"`
+	Stream              bool                         `json:"stream,omitempty"`
+	StreamOptions       *OAIStreamOptions            `json:"stream_options,omitempty"`
+	MaxTokens           int                          `json:"max_tokens,omitempty"`
+	Temperature         *float64                     `json:"temperature,omitempty"`
+	TopP                *float64                     `json:"top_p,omitempty"`
+	Tools               []OAITool                    `json:"tools,omitempty"`
+	ReasoningEffort     string                       `json:"reasoning_effort,omitempty"`
+	AnthropicTools      []ATool                      `json:"-"`
+	ResponseToolRoutes  map[string]responseToolRoute `json:"-"`
+	ResponseToolAliases map[string]string            `json:"-"`
 }
 
 type OAIStreamOptions struct {
@@ -203,6 +211,7 @@ type ResponseTool struct {
 	Parameters        json.RawMessage `json:"parameters,omitempty"`
 	SearchContextSize string          `json:"search_context_size,omitempty"`
 	UserLocation      json.RawMessage `json:"user_location,omitempty"`
+	Tools             []ResponseTool  `json:"tools,omitempty"`
 }
 
 type OAIMessage struct {
@@ -236,14 +245,38 @@ type OAIFunction struct {
 }
 
 type OAIToolCall struct {
-	ID       string          `json:"id"`
-	Type     string          `json:"type"`
-	Function OAICallFunction `json:"function"`
+	ID        string          `json:"id"`
+	Type      string          `json:"type"`
+	Function  OAICallFunction `json:"function"`
+	Namespace string          `json:"-"`
 }
 
 type OAICallFunction struct {
 	Name      string `json:"name"`
 	Arguments string `json:"arguments"`
+}
+
+type responseToolRoute struct {
+	Name      string
+	Namespace string
+}
+
+type responseRecoveryRecord struct {
+	ID            string          `json:"id"`
+	CreatedAt     string          `json:"created_at"`
+	Model         string          `json:"model"`
+	Route         string          `json:"route"`
+	RetryCount    int             `json:"retry_count"`
+	Error         string          `json:"error"`
+	Request       json.RawMessage `json:"request,omitempty"`
+	VisibleOutput bool            `json:"visible_output"`
+	Recovered     bool            `json:"recovered"`
+}
+
+type responseStreamAttemptState struct {
+	Created bool
+	Text    string
+	Usage   tokenUsage
 }
 
 var reasoningContentCache = struct {
@@ -297,7 +330,7 @@ func listCmd() *cobra.Command {
 	}}
 }
 
-var fallbackModelIDs = []string{"glm-5.1", "glm-5", "kimi-k2.6", "kimi-k2.5", "mimo-v2.5-pro", "mimo-v2.5", "mimo-v2-pro", "mimo-v2-omni", "minimax-m3", "minimax-m2.7", "minimax-m2.5", "deepseek-v4-pro", "deepseek-v4-flash", "qwen3.7-max", "qwen3.6-plus", "qwen3.5-plus"}
+var fallbackModelIDs = []string{"glm-5.1", "glm-5", "kimi-k2.6", "kimi-k2.5", "mimo-v2.5-pro", "mimo-v2.5", "mimo-v2-pro", "mimo-v2-omni", "minimax-m3", "minimax-m2.7", "minimax-m2.5", "deepseek-v4-pro", "deepseek-v4-flash", "qwen3.7-max", "qwen3.7-plus", "qwen3.6-plus", "qwen3.5-plus"}
 
 func knownModelIDs() []string {
 	if ids, err := getOfficialModels(); err == nil && len(ids) > 0 {
@@ -321,8 +354,10 @@ func knownModelIDs() []string {
 type openCodeModelMetadata struct {
 	DisplayName             string
 	Description             string
+	BaseInstructions        string
 	InputModalities         []string
 	CodexInputModalities    []string
+	ApplyPatchToolType      any
 	ContextWindow           int
 	MaxContextWindow        int
 	UsesAnthropicEndpoint   bool
@@ -333,20 +368,34 @@ type openCodeModelMetadata struct {
 	DefaultReasoningLevel   any
 	ReasoningSummaries      bool
 	DefaultReasoningSummary string
+	SupportVerbosity        bool
+	DefaultVerbosity        any
+	WebSearchToolType       string
 }
 
 func modelMetadata(model string) openCodeModelMetadata {
 	id := modelID(model)
+	template := defaultCodexModelTemplate()
+	if loaded, err := codexTemplate.get(); err == nil {
+		template = loaded
+	}
 	meta := openCodeModelMetadata{
+		BaseInstructions:        template.BaseInstructions,
 		DisplayName:             id,
 		Description:             "OpenCode Go model",
 		InputModalities:         []string{"text"},
 		CodexInputModalities:    []string{"text"},
+		ApplyPatchToolType:      "freeform",
 		ContextWindow:           128000,
 		MaxContextWindow:        128000,
-		DefaultReasoningLevel:   nil,
-		SupportedReasoning:      []any{},
-		DefaultReasoningSummary: "none",
+		DefaultReasoningLevel:   template.DefaultReasoningLevel,
+		SupportedReasoning:      append([]any(nil), template.SupportedReasoning...),
+		ParallelToolCalls:       template.SupportsParallelToolCalls,
+		ReasoningSummaries:      template.SupportsReasoningSummaries,
+		DefaultReasoningSummary: template.DefaultReasoningSummary,
+		SupportVerbosity:        template.SupportVerbosity,
+		DefaultVerbosity:        template.DefaultVerbosity,
+		WebSearchToolType:       template.WebSearchToolType,
 	}
 	if remote, err := getRemoteModels(); err == nil {
 		if rm, ok := remote[id]; ok {
@@ -391,7 +440,101 @@ func modelMetadata(model string) openCodeModelMetadata {
 			meta.CodexInputModalities = []string{"text", "image"}
 		}
 	}
+	if strings.HasPrefix(id, "qwen3.7-") && !meta.UsesAnthropicEndpoint {
+		meta.UsesAnthropicEndpoint = true
+	}
+	if strings.HasPrefix(id, "qwen3.7-") {
+		meta.BaseInstructions = strings.TrimSpace(meta.BaseInstructions) + "\n\n" +
+			"Stay within the same turn until you either provide the requested answer or need a blocking user decision. " +
+			"Do not end your turn with a progress update such as 'I am going to check' or 'let me verify'; if more investigation is needed, continue using tools in the same turn instead of stopping after the update."
+	}
 	return meta
+}
+
+type codexModelTemplateMetadata struct {
+	BaseInstructions           string
+	SupportedReasoning         []any
+	DefaultReasoningLevel      any
+	SupportsReasoningSummaries bool
+	DefaultReasoningSummary    string
+	SupportVerbosity           bool
+	DefaultVerbosity           any
+	SupportsParallelToolCalls  bool
+	WebSearchToolType          string
+}
+
+func defaultCodexModelTemplate() codexModelTemplateMetadata {
+	return codexModelTemplateMetadata{
+		BaseInstructions:           "You are Codex, a coding agent running in a terminal-based coding assistant.",
+		SupportedReasoning:         []any{},
+		DefaultReasoningLevel:      nil,
+		SupportsReasoningSummaries: false,
+		DefaultReasoningSummary:    "none",
+		SupportVerbosity:           false,
+		DefaultVerbosity:           nil,
+		SupportsParallelToolCalls:  false,
+		WebSearchToolType:          "text",
+	}
+}
+
+func loadCodexModelTemplate() (codexModelTemplateMetadata, error) {
+	path := sourceCodexModelsCacheFile()
+	if path == "" {
+		return defaultCodexModelTemplate(), os.ErrNotExist
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return defaultCodexModelTemplate(), err
+	}
+	var cache struct {
+		Models []map[string]any `json:"models"`
+	}
+	if err := json.Unmarshal(b, &cache); err != nil {
+		return defaultCodexModelTemplate(), err
+	}
+	var picked map[string]any
+	for _, model := range cache.Models {
+		slug, _ := model["slug"].(string)
+		if strings.HasPrefix(slug, "gpt-5") {
+			picked = model
+			break
+		}
+	}
+	if picked == nil && len(cache.Models) > 0 {
+		picked = cache.Models[0]
+	}
+	if picked == nil {
+		return defaultCodexModelTemplate(), errors.New("models cache contained no models")
+	}
+	tpl := defaultCodexModelTemplate()
+	if s, _ := picked["base_instructions"].(string); strings.TrimSpace(s) != "" {
+		tpl.BaseInstructions = s
+	}
+	if v, ok := picked["supported_reasoning_levels"].([]any); ok {
+		tpl.SupportedReasoning = append([]any(nil), v...)
+	}
+	if v, ok := picked["default_reasoning_level"]; ok {
+		tpl.DefaultReasoningLevel = v
+	}
+	if v, ok := picked["supports_reasoning_summaries"].(bool); ok {
+		tpl.SupportsReasoningSummaries = v
+	}
+	if s, _ := picked["default_reasoning_summary"].(string); s != "" {
+		tpl.DefaultReasoningSummary = s
+	}
+	if v, ok := picked["support_verbosity"].(bool); ok {
+		tpl.SupportVerbosity = v
+	}
+	if v, ok := picked["default_verbosity"]; ok {
+		tpl.DefaultVerbosity = v
+	}
+	if v, ok := picked["supports_parallel_tool_calls"].(bool); ok {
+		tpl.SupportsParallelToolCalls = v
+	}
+	if s, _ := picked["web_search_tool_type"].(string); s != "" {
+		tpl.WebSearchToolType = s
+	}
+	return tpl, nil
 }
 
 func codexSupportedModalities(modalities []string) []string {
@@ -808,6 +951,10 @@ func launchCmd() *cobra.Command {
 		if serverCmd != nil {
 			defer stopManagedServer(serverCmd)
 		}
+		runtimeHome, err := prepareCodexRuntimeHome(codexHomeDir())
+		if err != nil {
+			return fmt.Errorf("failed to prepare writable codex runtime home: %w", err)
+		}
 		codexArgs := []string{"--profile", codexProfileName}
 		if model != "" {
 			codexArgs = append(codexArgs, "-m", model)
@@ -819,11 +966,11 @@ func launchCmd() *cobra.Command {
 		}
 		c := exec.Command(bin, codexArgs...)
 		c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
-		c.Env = append(os.Environ(), "OPENAI_API_KEY=ocgo", "CODEX_HOME="+codexHomeDir())
+		c.Env = append(os.Environ(), "OPENAI_API_KEY=ocgo", "CODEX_HOME="+runtimeHome)
 		if mappings, err := loadModelMappings(); err == nil {
 			printLaunchMapping("codex", mappings["codex"])
 		}
-		return c.Run()
+		return runForegroundLaunchCommand("codex", c)
 	}}
 	codex.Flags().StringVar(&model, "model", "", "OpenCode Go model ID")
 	codex.Flags().BoolVar(&codexConfigOnly, "config", false, "Configure Codex profile without launching")
@@ -980,6 +1127,7 @@ func proxyChatCompletions(w http.ResponseWriter, r *http.Request, cfg Config) {
 	}
 	var or OAIRequest
 	if json.Unmarshal(body, &or) == nil && modelUsesAnthropicEndpoint(or.Model) {
+		logProxyToolSummary("chat.completions->anthropic", or.Model, summarizeOAITools(or.Tools), summarizeAnthropicTools(or.AnthropicTools))
 		or.Model = modelID(or.Model)
 		if err := validateImageSupport(or); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -1002,6 +1150,9 @@ func proxyChatCompletions(w http.ResponseWriter, r *http.Request, cfg Config) {
 		}
 		writeChatCompletionsResponseFromAnthropic(w, resp.Body, or.Model)
 		return
+	}
+	if json.Unmarshal(body, &or) == nil {
+		logProxyToolSummary("chat.completions->openai", or.Model, summarizeOAITools(or.Tools), summarizeAnthropicTools(or.AnthropicTools))
 	}
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, openAIURL, bytes.NewReader(body))
 	if err != nil {
@@ -1032,12 +1183,21 @@ func proxyResponses(w http.ResponseWriter, r *http.Request, cfg Config) {
 		return
 	}
 	or := responsesToChat(rr)
+	logProxyToolSummary("responses.incoming", rr.Model, summarizeResponseTools(rr.Tools), nil)
+	logProxyToolSummary("responses.converted", or.Model, summarizeOAITools(or.Tools), summarizeAnthropicTools(or.AnthropicTools))
 	if err := validateImageSupport(or); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	recoveryRequest, _ := json.Marshal(rr)
 	if modelUsesAnthropicEndpoint(or.Model) {
 		or.Model = modelID(or.Model)
+		if rr.Stream {
+			streamResponsesFromAnthropicWithRecovery(w, or.Model, or.ResponseToolRoutes, recoveryRequest, func() (*http.Response, error) {
+				return forwardAnthropic(r.Context(), cfg, chatToAnthropic(or))
+			})
+			return
+		}
 		resp, err := forwardAnthropic(r.Context(), cfg, chatToAnthropic(or))
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
@@ -1049,14 +1209,22 @@ func proxyResponses(w http.ResponseWriter, r *http.Request, cfg Config) {
 			_, _ = io.Copy(w, resp.Body)
 			return
 		}
-		if rr.Stream {
-			streamResponsesFromAnthropic(w, resp.Body, or.Model)
-			return
-		}
-		writeResponsesResponseFromAnthropic(w, resp.Body, or.Model)
+		writeResponsesResponseFromAnthropic(w, resp.Body, or.Model, or.ResponseToolRoutes)
 		return
 	}
 	body, _ := json.Marshal(or)
+	if rr.Stream {
+		streamResponsesWithRecovery(w, or.Model, or.ResponseToolRoutes, recoveryRequest, func() (*http.Response, error) {
+			req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, openAIURL, bytes.NewReader(body))
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+			req.Header.Set("Content-Type", "application/json")
+			return (&http.Client{Timeout: 10 * time.Minute}).Do(req)
+		})
+		return
+	}
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, openAIURL, bytes.NewReader(body))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -1075,11 +1243,7 @@ func proxyResponses(w http.ResponseWriter, r *http.Request, cfg Config) {
 		_, _ = io.Copy(w, resp.Body)
 		return
 	}
-	if rr.Stream {
-		streamResponses(w, resp.Body, or.Model)
-		return
-	}
-	writeResponsesResponse(w, resp.Body, or.Model)
+	writeResponsesResponse(w, resp.Body, or.Model, or.ResponseToolRoutes)
 }
 
 func copyHeaders(dst, src http.Header) {
@@ -1088,6 +1252,191 @@ func copyHeaders(dst, src http.Header) {
 			dst.Add(k, v)
 		}
 	}
+}
+
+func streamResponsesWithRecovery(w http.ResponseWriter, model string, routes map[string]responseToolRoute, recoveryRequest json.RawMessage, fetch func() (*http.Response, error)) {
+	streamResponsesWithRecoveryMode(w, model, routes, recoveryRequest, "responses", fetch, streamResponsesAttempt)
+}
+
+func streamResponsesFromAnthropicWithRecovery(w http.ResponseWriter, model string, routes map[string]responseToolRoute, recoveryRequest json.RawMessage, fetch func() (*http.Response, error)) {
+	streamResponsesWithRecoveryMode(w, model, routes, recoveryRequest, "responses.anthropic", fetch, streamResponsesFromAnthropicAttempt)
+}
+
+func streamResponsesWithRecoveryMode(
+	w http.ResponseWriter,
+	model string,
+	routes map[string]responseToolRoute,
+	recoveryRequest json.RawMessage,
+	route string,
+	fetch func() (*http.Response, error),
+	attempt func(http.ResponseWriter, io.Reader, string, map[string]responseToolRoute) (responseStreamAttemptState, error),
+) {
+	for retries := 0; ; retries++ {
+		resp, err := fetchStreamResponseWithKeepAlive(w, fetch)
+		if err != nil {
+			logProxyStreamError(route, model, err)
+			if retries < responseStreamRetryLimit {
+				fmt.Fprintf(os.Stderr, "ocgo stream recovery: route=%s model=%s retries=%d retrying=true fetch_error=true\n", route, model, retries+1)
+				continue
+			}
+			recoveryID := persistResponseRecovery(responseRecoveryRecord{
+				ID:            newResponseRecoveryID(),
+				CreatedAt:     time.Now().UTC().Format(time.RFC3339Nano),
+				Model:         model,
+				Route:         route,
+				RetryCount:    retries,
+				Error:         err.Error(),
+				Request:       recoveryRequest,
+				VisibleOutput: false,
+				Recovered:     false,
+			})
+			emitResponseFailure(w, false, "resp_ocgo", model, err, nil, tokenUsage{}, recoveryID)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			return
+		}
+	state, streamErr := func() (responseStreamAttemptState, error) {
+			defer resp.Body.Close()
+			if resp.StatusCode >= 400 {
+				return responseStreamAttemptState{}, upstreamStatusError(resp)
+			}
+			return attempt(w, resp.Body, model, routes)
+		}()
+		if streamErr == nil {
+			if retries > 0 {
+				fmt.Fprintf(os.Stderr, "ocgo stream recovery: route=%s model=%s retries=%d recovered=true\n", route, model, retries)
+			}
+			return
+		}
+		logProxyStreamError(route, model, streamErr)
+		if !state.Created && retries < responseStreamRetryLimit {
+			fmt.Fprintf(os.Stderr, "ocgo stream recovery: route=%s model=%s retries=%d retrying=true\n", route, model, retries+1)
+			continue
+		}
+		recoveryID := persistResponseRecovery(responseRecoveryRecord{
+			ID:            newResponseRecoveryID(),
+			CreatedAt:     time.Now().UTC().Format(time.RFC3339Nano),
+			Model:         model,
+			Route:         route,
+			RetryCount:    retries,
+			Error:         streamErr.Error(),
+			Request:       recoveryRequest,
+			VisibleOutput: state.Created,
+			Recovered:     false,
+		})
+		emitResponseFailure(w, state.Created, "resp_ocgo", model, streamErr, responseMessageOutput(state.Text, state.Created), state.Usage, recoveryID)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		return
+	}
+}
+
+func fetchStreamResponseWithKeepAlive(w http.ResponseWriter, fetch func() (*http.Response, error)) (*http.Response, error) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		return fetch()
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	type fetchResult struct {
+		resp *http.Response
+		err  error
+	}
+	resultCh := make(chan fetchResult, 1)
+	go func() {
+		resp, err := fetch()
+		resultCh <- fetchResult{resp: resp, err: err}
+	}()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case result := <-resultCh:
+			return result.resp, result.err
+		case <-ticker.C:
+			_, _ = io.WriteString(w, ": ocgo keep-alive\n\n")
+			flusher.Flush()
+		}
+	}
+}
+
+func upstreamStatusError(resp *http.Response) error {
+	if resp == nil {
+		return errors.New("upstream returned an empty response")
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	message := strings.TrimSpace(string(body))
+	if message == "" {
+		return fmt.Errorf("upstream returned status %d", resp.StatusCode)
+	}
+	return fmt.Errorf("upstream returned status %d: %s", resp.StatusCode, message)
+}
+
+func logProxyToolSummary(stage, model string, primary, secondary []string) {
+	parts := []string{fmt.Sprintf("stage=%s", stage), fmt.Sprintf("model=%s", model)}
+	parts = append(parts, fmt.Sprintf("tools=%d[%s]", len(primary), strings.Join(primary, ", ")))
+	if secondary != nil {
+		parts = append(parts, fmt.Sprintf("anthropic_tools=%d[%s]", len(secondary), strings.Join(secondary, ", ")))
+	}
+	fmt.Fprintf(os.Stderr, "ocgo tool summary: %s\n", strings.Join(parts, " "))
+}
+
+func summarizeResponseTools(tools []ResponseTool) []string {
+	out := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		name := strings.TrimSpace(tool.Name)
+		typ := strings.TrimSpace(tool.Type)
+		switch {
+		case name != "" && typ != "":
+			out = append(out, typ+":"+name)
+		case name != "":
+			out = append(out, name)
+		case typ != "":
+			out = append(out, typ)
+		default:
+			out = append(out, "<unknown>")
+		}
+	}
+	return out
+}
+
+func summarizeOAITools(tools []OAITool) []string {
+	out := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		name := strings.TrimSpace(tool.Function.Name)
+		typ := strings.TrimSpace(tool.Type)
+		switch {
+		case name != "" && typ != "":
+			out = append(out, typ+":"+name)
+		case name != "":
+			out = append(out, name)
+		case typ != "":
+			out = append(out, typ)
+		default:
+			out = append(out, "<unknown>")
+		}
+	}
+	return out
+}
+
+func summarizeAnthropicTools(tools []ATool) []string {
+	out := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		name := strings.TrimSpace(tool.Name)
+		typ := strings.TrimSpace(tool.Type)
+		switch {
+		case name != "" && typ != "":
+			out = append(out, typ+":"+name)
+		case name != "":
+			out = append(out, name)
+		case typ != "":
+			out = append(out, typ)
+		default:
+			out = append(out, "<unknown>")
+		}
+	}
+	return out
 }
 
 func forwardAnthropic(ctx context.Context, cfg Config, ar AnthropicRequest) (*http.Response, error) {
@@ -1276,7 +1625,7 @@ func stripCacheControl(v any) any {
 func ensureAnthropicRequestDefaults(ar *AnthropicRequest) {
 	ar.Model = resolveToolModel("claude", ar.Model)
 	if ar.MaxTokens == 0 {
-		ar.MaxTokens = 4096
+		ar.MaxTokens = defaultMaxOutputTokens
 	}
 }
 
@@ -1304,6 +1653,10 @@ func prepareChatBody(body []byte) ([]byte, error) {
 	if mapped := resolveToolModel("codex", model); mapped != model {
 		req["model"] = mapped
 		model = mapped
+		changed = true
+	}
+	if adjusted := normalizeReasoningEffortForModel(model, stringValue(req["reasoning_effort"])); adjusted != stringValue(req["reasoning_effort"]) {
+		req["reasoning_effort"] = adjusted
 		changed = true
 	}
 	if rawChatBodyHasImages(req) {
@@ -1357,6 +1710,23 @@ func downstreamReasoningEffort(values ...json.RawMessage) string {
 		}
 	}
 	return ""
+}
+
+func normalizeReasoningEffortForModel(model, effort string) string {
+	effort = strings.TrimSpace(effort)
+	if effort == "" {
+		return ""
+	}
+	id := modelID(model)
+	if strings.HasPrefix(id, "deepseek-") && effort == "minimal" {
+		return "low"
+	}
+	return effort
+}
+
+func stringValue(v any) string {
+	s, _ := v.(string)
+	return s
 }
 
 func reasoningEffortFromRaw(raw json.RawMessage) string {
@@ -1496,7 +1866,7 @@ func convertRequest(ar AnthropicRequest) OAIRequest {
 	model := resolveToolModel("claude", ar.Model)
 	out := OAIRequest{Model: model, Stream: ar.Stream, StreamOptions: streamUsageOptions(ar.Stream), MaxTokens: ar.MaxTokens, Temperature: ar.Temperature, TopP: ar.TopP, ReasoningEffort: downstreamReasoningEffort(ar.Reasoning, ar.Thinking, ar.OutputConfig, ar.ReasoningEffort, ar.Effort, ar.Level, ar.Depth)}
 	if out.MaxTokens == 0 {
-		out.MaxTokens = 4096
+		out.MaxTokens = defaultMaxOutputTokens
 	}
 	if sys := systemText(ar.System); sys != "" {
 		out.Messages = append(out.Messages, OAIMessage{Role: "system", Content: sys})
@@ -1515,25 +1885,119 @@ func convertRequest(ar AnthropicRequest) OAIRequest {
 
 func responsesToChat(rr ResponsesRequest) OAIRequest {
 	model := resolveToolModel("codex", rr.Model)
-	out := OAIRequest{Model: model, Stream: rr.Stream, StreamOptions: streamUsageOptions(rr.Stream), MaxTokens: rr.MaxTokens, Temperature: rr.Temperature, TopP: rr.TopP, ReasoningEffort: downstreamReasoningEffort(rr.Reasoning, rr.Thinking, rr.OutputConfig, rr.ReasoningEffort, rr.Effort, rr.Level, rr.Depth)}
+	out := OAIRequest{Model: model, Stream: rr.Stream, StreamOptions: streamUsageOptions(rr.Stream), MaxTokens: rr.MaxTokens, Temperature: rr.Temperature, TopP: rr.TopP, ReasoningEffort: normalizeReasoningEffortForModel(model, downstreamReasoningEffort(rr.Reasoning, rr.Thinking, rr.OutputConfig, rr.ReasoningEffort, rr.Effort, rr.Level, rr.Depth))}
 	if out.MaxTokens == 0 {
-		out.MaxTokens = 4096
+		out.MaxTokens = defaultMaxOutputTokens
 	}
 	if rr.Instructions != "" {
 		out.Messages = append(out.Messages, OAIMessage{Role: "system", Content: rr.Instructions})
 	}
 	out.Messages = append(out.Messages, sanitizeOAIToolMessages(responsesInputToMessages(rr.Input))...)
-	normalizeOAIToolCallArguments(out.Messages, responseToolStringArgKeys(rr.Tools))
-	for _, t := range rr.Tools {
-		if tool, ok := responseBuiltinToolToAnthropic(model, t); ok {
-			out.AnthropicTools = appendUniqueAnthropicTool(out.AnthropicTools, tool)
+	expanded := expandResponseTools(model, rr.Tools)
+	out.Tools = expanded.Tools
+	out.AnthropicTools = expanded.AnthropicTools
+	out.ResponseToolRoutes = expanded.Routes
+	out.ResponseToolAliases = expanded.Aliases
+	rewriteResponseToolCallNames(out.Messages, out.ResponseToolAliases)
+	normalizeOAIToolCallArguments(out.Messages, expanded.StringArgKeys)
+	return out
+}
+
+type expandedResponseTools struct {
+	Tools          []OAITool
+	AnthropicTools []ATool
+	StringArgKeys  map[string]string
+	Routes         map[string]responseToolRoute
+	Aliases        map[string]string
+}
+
+func expandResponseTools(model string, tools []ResponseTool) expandedResponseTools {
+	out := expandedResponseTools{
+		StringArgKeys: map[string]string{},
+		Routes:        map[string]responseToolRoute{},
+		Aliases:       map[string]string{},
+	}
+	usedNames := map[string]bool{}
+	addFunction := func(name, description string, parameters json.RawMessage, namespace string) {
+		backendName := uniqueResponseToolName(name, namespace, usedNames)
+		out.Tools = append(out.Tools, OAITool{Type: "function", Function: OAIFunction{Name: backendName, Description: description, Parameters: toolParametersOrDefault(parameters)}})
+		out.Routes[backendName] = responseToolRoute{Name: name, Namespace: namespace}
+		out.Aliases[responseToolKey(namespace, name)] = backendName
+		var schema map[string]any
+		if json.Unmarshal(parameters, &schema) == nil {
+			if key := singleStringPropertyName(schema); key != "" {
+				out.StringArgKeys[backendName] = key
+			}
+		}
+	}
+	for _, tool := range tools {
+		if builtIn, ok := responseBuiltinToolToAnthropic(model, tool); ok {
+			out.AnthropicTools = appendUniqueAnthropicTool(out.AnthropicTools, builtIn)
 			continue
 		}
-		if strings.TrimSpace(t.Name) != "" && (t.Type == "" || t.Type == "function") {
-			out.Tools = append(out.Tools, OAITool{Type: "function", Function: OAIFunction{Name: t.Name, Description: t.Description, Parameters: toolParametersOrDefault(t.Parameters)}})
+		if strings.EqualFold(strings.TrimSpace(tool.Type), "namespace") && strings.TrimSpace(tool.Name) != "" {
+			for _, child := range tool.Tools {
+				if strings.TrimSpace(child.Name) == "" {
+					continue
+				}
+				addFunction(strings.TrimSpace(child.Name), child.Description, child.Parameters, strings.TrimSpace(tool.Name))
+			}
+			continue
+		}
+		if strings.TrimSpace(tool.Name) != "" {
+			addFunction(strings.TrimSpace(tool.Name), tool.Description, tool.Parameters, "")
 		}
 	}
 	return out
+}
+
+func rewriteResponseToolCallNames(messages []OAIMessage, aliases map[string]string) {
+	if len(aliases) == 0 {
+		return
+	}
+	for i := range messages {
+		for j := range messages[i].ToolCalls {
+			call := &messages[i].ToolCalls[j]
+			backendName := aliases[responseToolKey(call.Namespace, call.Function.Name)]
+			if backendName == "" {
+				backendName = aliases[responseToolKey("", call.Function.Name)]
+			}
+			if backendName != "" {
+				call.Function.Name = backendName
+			}
+		}
+	}
+}
+
+func responseToolKey(namespace, name string) string {
+	return strings.TrimSpace(namespace) + "\x00" + strings.TrimSpace(name)
+}
+
+func uniqueResponseToolName(name, namespace string, used map[string]bool) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	if !used[name] {
+		used[name] = true
+		return name
+	}
+	base := strings.TrimSpace(namespace)
+	if base == "" {
+		base = "tool"
+	}
+	candidate := base + "__" + name
+	if !used[candidate] {
+		used[candidate] = true
+		return candidate
+	}
+	for i := 2; ; i++ {
+		candidate = fmt.Sprintf("%s__%s_%d", base, name, i)
+		if !used[candidate] {
+			used[candidate] = true
+			return candidate
+		}
+	}
 }
 
 func responseBuiltinToolToAnthropic(model string, t ResponseTool) (ATool, bool) {
@@ -1574,7 +2038,7 @@ func chatToAnthropic(or OAIRequest) AnthropicRequest {
 	model := resolveToolModel("codex", or.Model)
 	out := AnthropicRequest{Model: model, MaxTokens: or.MaxTokens, Stream: or.Stream, Temperature: or.Temperature, TopP: or.TopP}
 	if out.MaxTokens == 0 {
-		out.MaxTokens = 4096
+		out.MaxTokens = defaultMaxOutputTokens
 	}
 	var system []string
 	for _, m := range or.Messages {
@@ -2046,15 +2510,16 @@ func responsesInputToMessages(raw json.RawMessage) []OAIMessage {
 			}
 			out = append(out, OAIMessage{Role: role, Content: responsesContent(item["content"])})
 		case "function_call":
-			var id, callID, name, args string
+			var id, callID, name, args, namespace string
 			_ = json.Unmarshal(item["id"], &id)
 			_ = json.Unmarshal(item["call_id"], &callID)
 			_ = json.Unmarshal(item["name"], &name)
+			_ = json.Unmarshal(item["namespace"], &namespace)
 			_ = json.Unmarshal(item["arguments"], &args)
 			if callID == "" {
 				callID = id
 			}
-			pendingCalls = append(pendingCalls, OAIToolCall{ID: callID, Type: "function", Function: OAICallFunction{Name: name, Arguments: args}})
+			pendingCalls = append(pendingCalls, OAIToolCall{ID: callID, Type: "function", Function: OAICallFunction{Name: name, Arguments: args}, Namespace: namespace})
 		case "function_call_output":
 			if len(pendingCalls) > 0 {
 				out = append(out, assistantToolCallsMessage(pendingCalls))
@@ -2718,6 +3183,14 @@ func streamAnthropic(w http.ResponseWriter, body io.Reader, model string) {
 			}
 		}
 	}
+	if err := s.Err(); err != nil {
+		logProxyStreamError("anthropic", model, err)
+		writeAnthropicStreamError(w, err)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return
+	}
 	var calls []OAIToolCall
 	for _, tool := range tools {
 		calls = append(calls, tool.Call)
@@ -2811,6 +3284,20 @@ func parseAnthropicResponse(body io.Reader) anthropicParsedResponse {
 	return out
 }
 
+func responseFunctionCallItem(call OAIToolCall, routes map[string]responseToolRoute) map[string]any {
+	name := call.Function.Name
+	namespace := ""
+	if route, ok := routes[name]; ok {
+		name = route.Name
+		namespace = route.Namespace
+	}
+	item := map[string]any{"id": call.ID, "type": "function_call", "call_id": call.ID, "name": name, "arguments": call.Function.Arguments}
+	if namespace != "" {
+		item["namespace"] = namespace
+	}
+	return item
+}
+
 func writeChatCompletionsResponseFromAnthropic(w http.ResponseWriter, body io.Reader, model string) {
 	parsed := parseAnthropicResponse(body)
 	msg := map[string]any{"role": "assistant", "content": parsed.Text}
@@ -2823,7 +3310,7 @@ func writeChatCompletionsResponseFromAnthropic(w http.ResponseWriter, body io.Re
 	_ = json.NewEncoder(w).Encode(map[string]any{"id": "chatcmpl_ocgo", "object": "chat.completion", "created": time.Now().Unix(), "model": model, "choices": []map[string]any{{"index": 0, "message": msg, "finish_reason": finishReason}}, "usage": openAIUsage(parsed.Usage)})
 }
 
-func writeResponsesResponseFromAnthropic(w http.ResponseWriter, body io.Reader, model string) {
+func writeResponsesResponseFromAnthropic(w http.ResponseWriter, body io.Reader, model string, routes map[string]responseToolRoute) {
 	parsed := parseAnthropicResponse(body)
 	validToolCalls, invalidToolCalls := canonicalizeRecordedToolCalls(parsed.ToolCalls)
 	if warning := malformedToolCallWarning(invalidToolCalls); warning != "" {
@@ -2838,7 +3325,7 @@ func writeResponsesResponseFromAnthropic(w http.ResponseWriter, body io.Reader, 
 		output = append(output, map[string]any{"id": "msg_ocgo", "type": "message", "role": "assistant", "content": []map[string]string{{"type": "output_text", "text": parsed.Text}}})
 	}
 	for _, call := range validToolCalls {
-		output = append(output, map[string]any{"id": call.ID, "type": "function_call", "call_id": call.ID, "name": call.Function.Name, "arguments": call.Function.Arguments})
+		output = append(output, responseFunctionCallItem(call, routes))
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"id": "resp_ocgo", "object": "response", "created_at": time.Now().Unix(), "model": model, "status": "completed", "output": output, "usage": responsesUsage(parsed.Usage)})
@@ -2849,7 +3336,7 @@ func streamChatCompletionsFromAnthropic(w http.ResponseWriter, body io.Reader, m
 	flusher, _ := w.(http.Flusher)
 	writeChatCompletionChunk(w, model, map[string]any{"role": "assistant"}, nil)
 	tools := map[int]streamedResponseToolCall{}
-	readSSE(body, func(_ string, data []byte) bool {
+	if err := readSSE(body, func(_ string, data []byte) bool {
 		var v map[string]any
 		if json.Unmarshal(data, &v) != nil {
 			return true
@@ -2891,7 +3378,14 @@ func streamChatCompletionsFromAnthropic(w http.ResponseWriter, body io.Reader, m
 			flusher.Flush()
 		}
 		return true
-	})
+	}); err != nil {
+		logProxyStreamError("chat.completions.anthropic", model, err)
+		writeChatCompletionStreamError(w, err)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return
+	}
 	finish := "stop"
 	if len(tools) > 0 {
 		finish = "tool_calls"
@@ -2909,13 +3403,27 @@ func writeChatCompletionChunk(w io.Writer, model string, delta map[string]any, f
 	fmt.Fprintf(w, "data: %s\n\n", b)
 }
 
-func streamResponsesFromAnthropic(w http.ResponseWriter, body io.Reader, model string) {
+func streamResponsesFromAnthropic(w http.ResponseWriter, body io.Reader, model string, routes map[string]responseToolRoute) {
+	state, err := streamResponsesFromAnthropicAttempt(w, body, model, routes)
+	if err != nil {
+		logProxyStreamError("responses.anthropic", model, err)
+		emitResponseFailure(w, state.Created, "resp_ocgo", model, err, responseMessageOutput(state.Text, state.Created), state.Usage, "")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	}
+}
+
+func streamResponsesFromAnthropicAttempt(w http.ResponseWriter, body io.Reader, model string, routes map[string]responseToolRoute) (responseStreamAttemptState, error) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	flusher, _ := w.(http.Flusher)
 	id := "resp_ocgo"
-	writeResponseEvent(w, "response.created", map[string]any{"type": "response.created", "response": map[string]any{"id": id, "object": "response", "model": model, "status": "in_progress", "output": []any{}}})
-	if flusher != nil {
-		flusher.Flush()
+	created := false
+	ensureCreated := func() {
+		ensureResponseCreated(w, &created, id, model)
+		if flusher != nil {
+			flusher.Flush()
+		}
 	}
 	messageStarted := false
 	messageOutputIndex := -1
@@ -2924,7 +3432,7 @@ func streamResponsesFromAnthropic(w http.ResponseWriter, body io.Reader, model s
 	usage := tokenUsage{}
 	blockToTool := map[int]int{}
 	var tools []streamedResponseToolCall
-	readSSE(body, func(_ string, data []byte) bool {
+	if err := readSSE(body, func(_ string, data []byte) bool {
 		var v map[string]any
 		if json.Unmarshal(data, &v) != nil {
 			return true
@@ -2940,7 +3448,7 @@ func streamResponsesFromAnthropic(w http.ResponseWriter, body io.Reader, model s
 			block, _ := v["content_block"].(map[string]any)
 			switch blockType, _ := block["type"].(string); blockType {
 			case "text":
-				ensureResponseMessageStarted(w, &messageStarted, &messageOutputIndex, &nextOutputIndex)
+				ensureResponseMessageStarted(w, ensureCreated, &messageStarted, &messageOutputIndex, &nextOutputIndex)
 			case "tool_use":
 				callID, _ := block["id"].(string)
 				name, _ := block["name"].(string)
@@ -2959,7 +3467,7 @@ func streamResponsesFromAnthropic(w http.ResponseWriter, body io.Reader, model s
 			switch deltaType, _ := delta["type"].(string); deltaType {
 			case "text_delta":
 				if part, _ := delta["text"].(string); part != "" {
-					ensureResponseMessageStarted(w, &messageStarted, &messageOutputIndex, &nextOutputIndex)
+					ensureResponseMessageStarted(w, ensureCreated, &messageStarted, &messageOutputIndex, &nextOutputIndex)
 					text.WriteString(part)
 					writeResponseEvent(w, "response.output_text.delta", map[string]any{"type": "response.output_text.delta", "item_id": "msg_ocgo", "output_index": messageOutputIndex, "content_index": 0, "delta": part})
 				}
@@ -2979,10 +3487,12 @@ func streamResponsesFromAnthropic(w http.ResponseWriter, body io.Reader, model s
 			flusher.Flush()
 		}
 		return true
-	})
+	}); err != nil {
+		return responseStreamAttemptState{Created: created, Text: text.String(), Usage: usage}, err
+	}
 	validTools, invalidToolCalls := canonicalizeStreamedToolCalls(tools)
 	if warning := malformedToolCallWarning(invalidToolCalls); warning != "" {
-		ensureResponseMessageStarted(w, &messageStarted, &messageOutputIndex, &nextOutputIndex)
+		ensureResponseMessageStarted(w, ensureCreated, &messageStarted, &messageOutputIndex, &nextOutputIndex)
 		text.WriteString(warning)
 		writeResponseEvent(w, "response.output_text.delta", map[string]any{"type": "response.output_text.delta", "item_id": "msg_ocgo", "output_index": messageOutputIndex, "content_index": 0, "delta": warning})
 		if flusher != nil {
@@ -2991,23 +3501,32 @@ func streamResponsesFromAnthropic(w http.ResponseWriter, body io.Reader, model s
 	}
 	var output []any
 	if messageStarted {
+		ensureCreated()
 		writeResponseEvent(w, "response.output_text.done", map[string]any{"type": "response.output_text.done", "item_id": "msg_ocgo", "output_index": messageOutputIndex, "content_index": 0, "text": text.String()})
 		writeResponseEvent(w, "response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": messageOutputIndex, "item": map[string]any{"id": "msg_ocgo", "type": "message", "role": "assistant", "content": []map[string]string{{"type": "output_text", "text": text.String()}}}})
 		output = append(output, map[string]any{"id": "msg_ocgo", "type": "message", "role": "assistant", "content": []map[string]string{{"type": "output_text", "text": text.String()}}})
 	}
 	for _, tool := range validTools {
 		call := tool.Call
-		writeResponseEvent(w, "response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": tool.OutputIndex, "item": map[string]any{"id": call.ID, "type": "function_call", "call_id": call.ID, "name": call.Function.Name, "arguments": ""}})
+		ensureCreated()
+		addedItem := responseFunctionCallItem(OAIToolCall{ID: call.ID, Type: call.Type, Function: OAICallFunction{Name: call.Function.Name}}, routes)
+		addedItem["arguments"] = ""
+		writeResponseEvent(w, "response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": tool.OutputIndex, "item": addedItem})
 		writeResponseEvent(w, "response.function_call_arguments.delta", map[string]any{"type": "response.function_call_arguments.delta", "item_id": call.ID, "output_index": tool.OutputIndex, "delta": call.Function.Arguments})
-		item := map[string]any{"id": call.ID, "type": "function_call", "call_id": call.ID, "name": call.Function.Name, "arguments": call.Function.Arguments}
+		item := responseFunctionCallItem(call, routes)
 		writeResponseEvent(w, "response.function_call_arguments.done", map[string]any{"type": "response.function_call_arguments.done", "item_id": call.ID, "output_index": tool.OutputIndex, "arguments": call.Function.Arguments})
 		writeResponseEvent(w, "response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": tool.OutputIndex, "item": item})
 		output = append(output, item)
 	}
+	ensureCreated()
 	writeResponseEvent(w, "response.completed", map[string]any{"type": "response.completed", "response": map[string]any{"id": id, "object": "response", "model": model, "status": "completed", "output": output, "usage": responsesUsage(usage)}})
+	if flusher != nil {
+		flusher.Flush()
+	}
+	return responseStreamAttemptState{Created: created, Text: text.String(), Usage: usage}, nil
 }
 
-func readSSE(body io.Reader, handle func(event string, data []byte) bool) {
+func readSSE(body io.Reader, handle func(event string, data []byte) bool) error {
 	s := newSSEScanner(body)
 	var event string
 	var data []string
@@ -3026,7 +3545,7 @@ func readSSE(body io.Reader, handle func(event string, data []byte) bool) {
 		line := strings.TrimRight(s.Text(), "\r")
 		if line == "" {
 			if !flush() {
-				return
+				return nil
 			}
 			event = ""
 			continue
@@ -3039,7 +3558,11 @@ func readSSE(body io.Reader, handle func(event string, data []byte) bool) {
 			data = append(data, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 		}
 	}
+	if err := s.Err(); err != nil {
+		return err
+	}
 	_ = flush()
+	return nil
 }
 
 func newSSEScanner(body io.Reader) *bufio.Scanner {
@@ -3118,10 +3641,105 @@ func malformedToolCallWarning(names []string) string {
 	return fmt.Sprintf("ocgo dropped a malformed upstream tool call (%s): function.arguments was incomplete JSON. Retry with a smaller edit or apply_patch.", label)
 }
 
-func ensureResponseMessageStarted(w io.Writer, messageStarted *bool, messageOutputIndex *int, nextOutputIndex *int) {
+func describeStreamReadError(err error) string {
+	if errors.Is(err, bufio.ErrTooLong) {
+		return fmt.Sprintf("ocgo upstream stream chunk exceeded %d bytes", maxSSEScanTokenSize)
+	}
+	return fmt.Sprintf("ocgo upstream stream interrupted: %v", err)
+}
+
+func logProxyStreamError(route, model string, err error) {
+	fmt.Fprintf(os.Stderr, "ocgo stream error: route=%s model=%s err=%v\n", route, model, err)
+}
+
+func writeAnthropicStreamError(w io.Writer, err error) {
+	payload := map[string]any{
+		"type": "error",
+		"error": map[string]any{
+			"type":    "api_error",
+			"message": describeStreamReadError(err),
+		},
+	}
+	b, _ := json.Marshal(payload)
+	fmt.Fprintf(w, "event: error\ndata: %s\n\n", b)
+}
+
+func writeChatCompletionStreamError(w io.Writer, err error) {
+	payload := map[string]any{
+		"error": map[string]any{
+			"message": describeStreamReadError(err),
+			"type":    "api_error",
+		},
+	}
+	b, _ := json.Marshal(payload)
+	fmt.Fprintf(w, "data: %s\n\n", b)
+}
+
+func ensureResponseCreated(w io.Writer, created *bool, id, model string) {
+	if *created {
+		return
+	}
+	*created = true
+	writeResponseEvent(w, "response.created", map[string]any{
+		"type": "response.created",
+		"response": map[string]any{
+			"id":     id,
+			"object": "response",
+			"model":  model,
+			"status": "in_progress",
+			"output": []any{},
+		},
+	})
+}
+
+func responseMessageOutput(text string, started bool) []any {
+	if !started {
+		return nil
+	}
+	return []any{
+		map[string]any{
+			"id":      "msg_ocgo",
+			"type":    "message",
+			"role":    "assistant",
+			"content": []map[string]string{{"type": "output_text", "text": text}},
+		},
+	}
+}
+
+func writeResponseFailureEvent(w io.Writer, id, model string, err error, output []any, usage tokenUsage, recoveryID string) {
+	message := describeStreamReadError(err)
+	if strings.TrimSpace(recoveryID) != "" {
+		message += fmt.Sprintf(" (recovery_id=%s)", recoveryID)
+	}
+	writeResponseEvent(w, "response.failed", map[string]any{
+		"type": "response.failed",
+		"response": map[string]any{
+			"id":     id,
+			"object": "response",
+			"model":  model,
+			"status": "failed",
+			"output": output,
+			"error": map[string]any{
+				"message": message,
+				"type":    "server_error",
+			},
+			"usage": responsesUsage(usage),
+		},
+	})
+}
+
+func emitResponseFailure(w io.Writer, created bool, id, model string, err error, output []any, usage tokenUsage, recoveryID string) {
+	if !created {
+		ensureResponseCreated(w, &created, id, model)
+	}
+	writeResponseFailureEvent(w, id, model, err, output, usage, recoveryID)
+}
+
+func ensureResponseMessageStarted(w io.Writer, ensureCreated func(), messageStarted *bool, messageOutputIndex *int, nextOutputIndex *int) {
 	if *messageStarted {
 		return
 	}
+	ensureCreated()
 	*messageStarted = true
 	*messageOutputIndex = *nextOutputIndex
 	*nextOutputIndex++
@@ -3129,13 +3747,27 @@ func ensureResponseMessageStarted(w io.Writer, messageStarted *bool, messageOutp
 	writeResponseEvent(w, "response.content_part.added", map[string]any{"type": "response.content_part.added", "item_id": "msg_ocgo", "output_index": *messageOutputIndex, "content_index": 0, "part": map[string]any{"type": "output_text", "text": ""}})
 }
 
-func streamResponses(w http.ResponseWriter, body io.Reader, model string) {
+func streamResponses(w http.ResponseWriter, body io.Reader, model string, routes map[string]responseToolRoute) {
+	state, err := streamResponsesAttempt(w, body, model, routes)
+	if err != nil {
+		logProxyStreamError("responses", model, err)
+		emitResponseFailure(w, state.Created, "resp_ocgo", model, err, responseMessageOutput(state.Text, state.Created), state.Usage, "")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	}
+}
+
+func streamResponsesAttempt(w http.ResponseWriter, body io.Reader, model string, routes map[string]responseToolRoute) (responseStreamAttemptState, error) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	flusher, _ := w.(http.Flusher)
 	id := "resp_ocgo"
-	writeResponseEvent(w, "response.created", map[string]any{"type": "response.created", "response": map[string]any{"id": id, "object": "response", "model": model, "status": "in_progress", "output": []any{}}})
-	if flusher != nil {
-		flusher.Flush()
+	created := false
+	ensureCreated := func() {
+		ensureResponseCreated(w, &created, id, model)
+		if flusher != nil {
+			flusher.Flush()
+		}
 	}
 	messageStarted := false
 	messageDone := false
@@ -3164,7 +3796,7 @@ func streamResponses(w http.ResponseWriter, body io.Reader, model string) {
 			reasoning.WriteString(chunk.ReasoningContent)
 		}
 		if chunk.Content != "" {
-			ensureResponseMessageStarted(w, &messageStarted, &messageOutputIndex, &nextOutputIndex)
+			ensureResponseMessageStarted(w, ensureCreated, &messageStarted, &messageOutputIndex, &nextOutputIndex)
 			text.WriteString(chunk.Content)
 			writeResponseEvent(w, "response.output_text.delta", map[string]any{"type": "response.output_text.delta", "item_id": "msg_ocgo", "output_index": messageOutputIndex, "content_index": 0, "delta": chunk.Content})
 			if flusher != nil {
@@ -3198,6 +3830,9 @@ func streamResponses(w http.ResponseWriter, body io.Reader, model string) {
 			}
 		}
 	}
+	if err := s.Err(); err != nil {
+		return responseStreamAttemptState{Created: created, Text: text.String(), Usage: usage}, err
+	}
 	var toolCalls []OAIToolCall
 	validTools, invalidToolCalls := canonicalizeStreamedToolCalls(tools)
 	for _, tool := range validTools {
@@ -3205,7 +3840,7 @@ func streamResponses(w http.ResponseWriter, body io.Reader, model string) {
 	}
 	cacheReasoningContent(toolCalls, reasoning.String())
 	if warning := malformedToolCallWarning(invalidToolCalls); warning != "" {
-		ensureResponseMessageStarted(w, &messageStarted, &messageOutputIndex, &nextOutputIndex)
+		ensureResponseMessageStarted(w, ensureCreated, &messageStarted, &messageOutputIndex, &nextOutputIndex)
 		text.WriteString(warning)
 		writeResponseEvent(w, "response.output_text.delta", map[string]any{"type": "response.output_text.delta", "item_id": "msg_ocgo", "output_index": messageOutputIndex, "content_index": 0, "delta": warning})
 		if flusher != nil {
@@ -3214,6 +3849,7 @@ func streamResponses(w http.ResponseWriter, body io.Reader, model string) {
 	}
 	if messageStarted && !messageDone {
 		messageDone = true
+		ensureCreated()
 		writeResponseEvent(w, "response.output_text.done", map[string]any{"type": "response.output_text.done", "item_id": "msg_ocgo", "output_index": messageOutputIndex, "content_index": 0, "text": text.String()})
 		writeResponseEvent(w, "response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": messageOutputIndex, "item": map[string]any{"id": "msg_ocgo", "type": "message", "role": "assistant", "content": []map[string]string{{"type": "output_text", "text": text.String()}}}})
 	}
@@ -3223,14 +3859,22 @@ func streamResponses(w http.ResponseWriter, body io.Reader, model string) {
 	}
 	for _, tool := range validTools {
 		call := tool.Call
-		writeResponseEvent(w, "response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": tool.OutputIndex, "item": map[string]any{"id": call.ID, "type": "function_call", "call_id": call.ID, "name": call.Function.Name, "arguments": ""}})
+		ensureCreated()
+		addedItem := responseFunctionCallItem(OAIToolCall{ID: call.ID, Type: call.Type, Function: OAICallFunction{Name: call.Function.Name}}, routes)
+		addedItem["arguments"] = ""
+		writeResponseEvent(w, "response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": tool.OutputIndex, "item": addedItem})
 		writeResponseEvent(w, "response.function_call_arguments.delta", map[string]any{"type": "response.function_call_arguments.delta", "item_id": call.ID, "output_index": tool.OutputIndex, "delta": call.Function.Arguments})
-		item := map[string]any{"id": call.ID, "type": "function_call", "call_id": call.ID, "name": call.Function.Name, "arguments": call.Function.Arguments}
+		item := responseFunctionCallItem(call, routes)
 		writeResponseEvent(w, "response.function_call_arguments.done", map[string]any{"type": "response.function_call_arguments.done", "item_id": call.ID, "output_index": tool.OutputIndex, "arguments": call.Function.Arguments})
 		writeResponseEvent(w, "response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": tool.OutputIndex, "item": item})
 		output = append(output, item)
 	}
+	ensureCreated()
 	writeResponseEvent(w, "response.completed", map[string]any{"type": "response.completed", "response": map[string]any{"id": id, "object": "response", "model": model, "status": "completed", "output": output, "usage": responsesUsage(usage)}})
+	if flusher != nil {
+		flusher.Flush()
+	}
+	return responseStreamAttemptState{Created: created, Text: text.String(), Usage: usage}, nil
 }
 
 type streamedResponseToolCall struct {
@@ -3289,7 +3933,7 @@ func writeResponseEvent(w io.Writer, event string, payload any) {
 	fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b)
 }
 
-func writeResponsesResponse(w http.ResponseWriter, body io.Reader, model string) {
+func writeResponsesResponse(w http.ResponseWriter, body io.Reader, model string, routes map[string]responseToolRoute) {
 	var v struct {
 		Choices []struct {
 			Message struct {
@@ -3316,7 +3960,7 @@ func writeResponsesResponse(w http.ResponseWriter, body io.Reader, model string)
 				}
 			}
 			for _, call := range validToolCalls {
-				output = append(output, map[string]any{"id": call.ID, "type": "function_call", "call_id": call.ID, "name": call.Function.Name, "arguments": call.Function.Arguments})
+				output = append(output, responseFunctionCallItem(call, routes))
 			}
 		}
 	}
@@ -3353,6 +3997,10 @@ func startLaunchServer(base string) (*exec.Cmd, error) {
 	if healthy(base) {
 		return nil, nil
 	}
+	if pid, err := existingProxyPID(base); err == nil && pid > 0 {
+		fmt.Fprintf(os.Stderr, "ocgo launch server reuse: base=%s pid=%d\n", base, pid)
+		return nil, nil
+	}
 	cmd, err := startServerProcess(false)
 	if err != nil {
 		return nil, err
@@ -3364,6 +4012,11 @@ func startLaunchServer(base string) (*exec.Cmd, error) {
 			return cmd, nil
 		}
 		time.Sleep(200 * time.Millisecond)
+	}
+	if pid, err := existingProxyPID(base); err == nil && pid > 0 {
+		stopManagedServer(cmd)
+		fmt.Fprintf(os.Stderr, "ocgo launch server reuse: base=%s pid=%d\n", base, pid)
+		return nil, nil
 	}
 	stopManagedServer(cmd)
 	return nil, errors.New("proxy did not start")
@@ -3398,12 +4051,9 @@ func startServerProcess(detached bool) (*exec.Cmd, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(configDir(), 0755); err != nil {
-		return nil, err
-	}
 	args := []string{"serve"}
 	cmd := exec.Command(bin, args...)
-	logf, err := os.OpenFile(filepath.Join(configDir(), "ocgo.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	logf, err := openLaunchLogWriter()
 	if err != nil {
 		return nil, err
 	}
@@ -3419,11 +4069,372 @@ func startServerProcess(detached bool) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
+func openLaunchLogWriter() (*os.File, error) {
+	for _, path := range launchLogPaths() {
+		if path == os.DevNull {
+			f, err := os.OpenFile(path, os.O_WRONLY, 0644)
+			if err == nil {
+				return f, nil
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil && !canReuseReadOnlyCodexFile(err) {
+			continue
+		}
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		if err == nil {
+			return f, nil
+		}
+	}
+	return nil, fmt.Errorf("failed to open any ocgo launch log destination")
+}
+
+func runForegroundLaunchCommand(label string, cmd *exec.Cmd) error {
+	logf, err := openLaunchLogWriter()
+	if err != nil {
+		return cmd.Run()
+	}
+	defer logf.Close()
+
+	startedAt := time.Now()
+	fmt.Fprintf(logf, "ocgo launch child prepared: label=%s at=%s stdin_tty=%t stdout_tty=%t stderr_tty=%t args=%q\n",
+		label,
+		startedAt.UTC().Format(time.RFC3339Nano),
+		fileIsTTY(os.Stdin),
+		fileIsTTY(os.Stdout),
+		fileIsTTY(os.Stderr),
+		cmd.Args,
+	)
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(logf, "ocgo launch child start failed: label=%s err=%v\n", label, err)
+		return err
+	}
+	fmt.Fprintf(logf, "ocgo launch child started: label=%s pid=%d\n", label, cmd.Process.Pid)
+	waitErr := cmd.Wait()
+	fmt.Fprintf(logf, "ocgo launch child exited: label=%s pid=%d duration=%s result=%s\n",
+		label,
+		cmd.Process.Pid,
+		time.Since(startedAt).Round(time.Millisecond),
+		describeProcessExit(waitErr),
+	)
+	return waitErr
+}
+
+func describeProcessExit(err error) string {
+	if err == nil {
+		return "success"
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		status, ok := exitErr.Sys().(syscall.WaitStatus)
+		if ok && status.Signaled() {
+			return fmt.Sprintf("signal=%s", status.Signal())
+		}
+		return fmt.Sprintf("exit_code=%d", exitErr.ExitCode())
+	}
+	return "error=" + err.Error()
+}
+
+func fileIsTTY(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
+}
+
+func launchLogPaths() []string {
+	return []string{
+		filepath.Join(configDir(), "ocgo.log"),
+		filepath.Join(os.TempDir(), "ocgo.log"),
+		os.DevNull,
+	}
+}
+
+func prepareCodexRuntimeHome(sourceHome string) (string, error) {
+	if dirWritable(sourceHome) {
+		return sourceHome, nil
+	}
+	runtimeHome := filepath.Join(os.TempDir(), "ocgo-codex-home-runtime")
+	if err := os.MkdirAll(runtimeHome, 0755); err != nil {
+		return "", err
+	}
+	if err := seedCodexRuntimeHome(sourceHome, runtimeHome); err != nil {
+		return "", err
+	}
+	fmt.Fprintf(os.Stderr, "ocgo codex runtime fallback: source=%s runtime=%s\n", sourceHome, runtimeHome)
+	return runtimeHome, nil
+}
+
+func dirWritable(path string) bool {
+	if err := os.MkdirAll(path, 0755); err != nil {
+		return false
+	}
+	f, err := os.CreateTemp(path, ".ocgo-write-test-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+func seedCodexRuntimeHome(sourceHome, runtimeHome string) error {
+	if _, err := os.Stat(filepath.Join(runtimeHome, "config.toml")); errors.Is(err, os.ErrNotExist) {
+		if err := copyDirContentsFiltered(sourceHome, runtimeHome, skipVolatileCodexRuntimePath); err != nil {
+			return err
+		}
+	}
+	for _, name := range []string{"config.toml", codexProfileName + ".config.toml", "ocgo-models.json", "models_cache.json", "session_index.jsonl"} {
+		if err := copyFileIfExists(filepath.Join(sourceHome, name), filepath.Join(runtimeHome, name)); err != nil {
+			return err
+		}
+	}
+	if err := copyDir(filepath.Join(sourceHome, "sessions"), filepath.Join(runtimeHome, "sessions")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := rewriteCodexRuntimeTextReferences(sourceHome, runtimeHome); err != nil {
+		return err
+	}
+	if err := removeVolatileCodexRuntimeState(runtimeHome); err != nil {
+		return err
+	}
+	return nil
+}
+
+func copyDirContentsFiltered(srcDir, dstDir string, skip func(string) bool) error {
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		src := filepath.Join(srcDir, entry.Name())
+		if skip != nil && skip(src) {
+			continue
+		}
+		dst := filepath.Join(dstDir, entry.Name())
+		if entry.IsDir() {
+			if err := copyDirFiltered(src, dst, skip); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := copyFile(src, dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyDirContents(srcDir, dstDir string) error {
+	return copyDirContentsFiltered(srcDir, dstDir, nil)
+}
+
+func copyDirIfMissing(srcDir, dstDir string) error {
+	if _, err := os.Stat(dstDir); err == nil {
+		return nil
+	}
+	if _, err := os.Stat(srcDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return copyDir(srcDir, dstDir)
+}
+
+func copyDir(srcDir, dstDir string) error {
+	return copyDirFiltered(srcDir, dstDir, nil)
+}
+
+func copyDirFiltered(srcDir, dstDir string, skip func(string) bool) error {
+	return filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if skip != nil && skip(path) {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dstDir, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0755)
+		}
+		return copyFile(path, target)
+	})
+}
+
+func skipVolatileCodexRuntimePath(path string) bool {
+	name := filepath.Base(path)
+	return strings.HasPrefix(name, "state_") && strings.Contains(name, ".sqlite") ||
+		strings.HasPrefix(name, "logs_") && strings.Contains(name, ".sqlite")
+}
+
+func rewriteCodexRuntimeTextReferences(sourceHome, runtimeHome string) error {
+	for _, name := range []string{
+		"config.toml",
+		codexProfileName + ".config.toml",
+		"session_index.jsonl",
+		"history.jsonl",
+	} {
+		if err := rewriteFileString(filepath.Join(runtimeHome, name), sourceHome, runtimeHome); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rewriteFileString(path, from, to string) error {
+	if strings.TrimSpace(from) == "" || from == to {
+		return nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	updated := strings.ReplaceAll(string(b), from, to)
+	if updated == string(b) {
+		return nil
+	}
+	return os.WriteFile(path, []byte(updated), 0644)
+}
+
+func removeVolatileCodexRuntimeState(runtimeHome string) error {
+	patterns := []string{
+		filepath.Join(runtimeHome, "state_*.sqlite*"),
+		filepath.Join(runtimeHome, "logs_*.sqlite*"),
+	}
+	for _, pattern := range patterns {
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			return err
+		}
+		for _, match := range matches {
+			if err := os.Remove(match); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func copyFileIfExists(src, dst string) error {
+	if _, err := os.Stat(src); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return copyFile(src, dst)
+}
+
+func copyFile(src, dst string) error {
+	b, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+		return err
+	}
+	return os.WriteFile(dst, b, 0644)
+}
+
+func portFromBaseURL(base string) (int, error) {
+	u, err := url.Parse(base)
+	if err != nil {
+		return 0, err
+	}
+	portStr := u.Port()
+	if portStr == "" {
+		return 0, fmt.Errorf("missing port in base URL %q", base)
+	}
+	port, err := net.LookupPort("tcp", portStr)
+	if err != nil {
+		return 0, err
+	}
+	return port, nil
+}
+
+func existingProxyPID(base string) (int, error) {
+	if pid, err := readPID(); err == nil && pid > 0 {
+		if processExists(pid) {
+			return pid, nil
+		}
+		_ = os.Remove(pidFile())
+	}
+	port, err := portFromBaseURL(base)
+	if err != nil {
+		return 0, err
+	}
+	return findListenerPID(port)
+}
+
+func processExists(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil || proc == nil {
+		return false
+	}
+	err = proc.Signal(syscall.Signal(0))
+	return err == nil
+}
+
 func configDir() string  { home, _ := os.UserHomeDir(); return filepath.Join(home, ".config", "ocgo") }
 func configFile() string { return filepath.Join(configDir(), "config.json") }
 func pidFile() string    { return filepath.Join(configDir(), "ocgo.pid") }
+func recoveryDir() string {
+	return filepath.Join(configDir(), "recovery")
+}
 
 var modelMappingFile = func() string { return filepath.Join(configDir(), "model-mapping.json") }
+
+func newResponseRecoveryID() string {
+	return fmt.Sprintf("resp-%d", time.Now().UTC().UnixNano())
+}
+
+func recoveryFile(id string) string {
+	return filepath.Join(recoveryDir(), id+".json")
+}
+
+func persistResponseRecovery(record responseRecoveryRecord) string {
+	if strings.TrimSpace(record.ID) == "" {
+		record.ID = newResponseRecoveryID()
+	}
+	if err := os.MkdirAll(recoveryDir(), 0755); err != nil {
+		fmt.Fprintf(os.Stderr, "ocgo recovery checkpoint skipped: mkdir err=%v\n", err)
+		return ""
+	}
+	b, err := json.MarshalIndent(record, "", "  ")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ocgo recovery checkpoint skipped: marshal err=%v\n", err)
+		return ""
+	}
+	path := recoveryFile(record.ID)
+	if err := os.WriteFile(path, append(b, '\n'), 0600); err != nil {
+		fmt.Fprintf(os.Stderr, "ocgo recovery checkpoint skipped: write err=%v\n", err)
+		return ""
+	}
+	fmt.Fprintf(os.Stderr, "ocgo recovery checkpoint saved: id=%s path=%s\n", record.ID, path)
+	return record.ID
+}
 
 func codexHomeDir() string {
 	if home := strings.TrimSpace(os.Getenv("OCGO_CODEX_HOME")); home != "" {
@@ -3473,18 +4484,255 @@ func writeCodexProfile(path, baseURL string) error {
 		`wire_api = "responses"`,
 		"",
 	}, "\n")
-	if err := os.WriteFile(profilePath, []byte(profileText), 0644); err != nil {
+	if err := writeFileIfChanged(profilePath, []byte(profileText), 0644); err != nil {
 		return err
+	}
+	text, err := loadCodexRootConfig(path)
+	if err != nil {
+		return err
+	}
+	cleaned := normalizeCodexRootConfig(text)
+	return writeFileIfChanged(path, []byte(cleaned), 0644)
+}
+
+func normalizeCodexRootConfig(text string) string {
+	return normalizeMCPServerConfig(stripLegacyCodexProfile(text))
+}
+
+func loadCodexRootConfig(path string) (string, error) {
+	sourcePath := sourceCodexConfigFile(path)
+	if sourcePath != "" {
+		b, err := os.ReadFile(sourcePath)
+		if err == nil {
+			return string(b), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
 	}
 	b, err := os.ReadFile(path)
-	text := ""
 	if err == nil {
-		text = string(b)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+		return string(b), nil
 	}
-	cleaned := stripLegacyCodexProfile(text)
-	return os.WriteFile(path, []byte(cleaned), 0644)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	return "", err
+}
+
+func sourceCodexConfigFile(targetPath string) string {
+	sourceHome := strings.TrimSpace(os.Getenv("CODEX_HOME"))
+	if sourceHome == "" || sameDir(sourceHome, filepath.Dir(targetPath)) {
+		home, _ := os.UserHomeDir()
+		sourceHome = filepath.Join(home, ".codex")
+	}
+	sourcePath := filepath.Join(sourceHome, "config.toml")
+	if samePath(sourcePath, targetPath) {
+		return ""
+	}
+	return sourcePath
+}
+
+func sourceCodexModelsCacheFile() string {
+	sourceHome := strings.TrimSpace(os.Getenv("CODEX_HOME"))
+	ocgoHome := codexHomeDir()
+	if sourceHome == "" || sameDir(sourceHome, ocgoHome) {
+		home, _ := os.UserHomeDir()
+		sourceHome = filepath.Join(home, ".codex")
+	}
+	path := filepath.Join(sourceHome, "models_cache.json")
+	if samePath(path, filepath.Join(ocgoHome, "models_cache.json")) {
+		return ""
+	}
+	return path
+}
+
+func normalizeMCPServerConfig(text string) string {
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines)+8)
+	var section []string
+	var sectionName string
+	flush := func() {
+		if section == nil {
+			return
+		}
+		out = append(out, normalizeMCPServerSection(sectionName, section)...)
+		section = nil
+		sectionName = ""
+	}
+	for _, line := range lines {
+		if name, ok := mcpServerSectionName(line); ok {
+			flush()
+			section = []string{line}
+			sectionName = name
+			continue
+		}
+		if isTOMLSectionHeader(line) {
+			flush()
+			out = append(out, line)
+			continue
+		}
+		if section != nil {
+			section = append(section, line)
+			continue
+		}
+		out = append(out, line)
+	}
+	flush()
+	return strings.Join(out, "\n")
+}
+
+func normalizeMCPServerSection(name string, section []string) []string {
+	if len(section) == 0 {
+		return section
+	}
+	out := append([]string(nil), section...)
+	keys := map[string]bool{}
+	command := ""
+	argsIndex := -1
+	var args []string
+	for i := 1; i < len(out); i++ {
+		key, value, ok := tomlAssignment(out[i])
+		if !ok {
+			continue
+		}
+		keys[key] = true
+		switch key {
+		case "command":
+			_ = json.Unmarshal([]byte(value), &command)
+		case "args":
+			argsIndex = i
+			args = nil
+			_ = json.Unmarshal([]byte(value), &args)
+		}
+	}
+	if name == "chrome-devtools" && strings.EqualFold(strings.TrimSpace(command), "npx") && len(args) > 0 && !containsArg(args, "-y") {
+		args = append([]string{"-y"}, args...)
+	}
+	if name == "chrome-devtools" && strings.EqualFold(strings.TrimSpace(command), "npx") && len(args) > 0 {
+		if executable := managedChromeExecutablePath(); executable != "" && !containsArgWithPrefix(args, "--executablePath") && !containsArgWithPrefix(args, "-e=") && !containsArg(args, "-e") && !containsArgWithPrefix(args, "--browserUrl") && !containsArgWithPrefix(args, "--wsEndpoint") && !containsArg(args, "--autoConnect") {
+			args = append(args, "--executablePath="+executable)
+		}
+		if !containsArg(args, "--headless") && !containsArg(args, "--no-headless") && !containsArgWithPrefix(args, "--browserUrl") && !containsArgWithPrefix(args, "--wsEndpoint") && !containsArg(args, "--autoConnect") {
+			args = append(args, "--headless")
+		}
+		if !containsArg(args, "--isolated") && !containsArg(args, "--no-isolated") {
+			args = append(args, "--isolated")
+		}
+		if !containsArgWithPrefix(args, "--chrome-arg=--no-sandbox") {
+			args = append(args, "--chrome-arg=--no-sandbox")
+		}
+		if !containsArgWithPrefix(args, "--chrome-arg=--disable-setuid-sandbox") {
+			args = append(args, "--chrome-arg=--disable-setuid-sandbox")
+		}
+	}
+	if argsIndex >= 0 && args != nil {
+		out[argsIndex] = fmt.Sprintf("args = %s", marshalJSON(args))
+	}
+	if !keys["enabled"] {
+		out = append(out, `enabled = true`)
+	}
+	if !keys["startup_timeout_sec"] {
+		out = append(out, `startup_timeout_sec = 20`)
+	}
+	if !keys["tool_timeout_sec"] {
+		out = append(out, `tool_timeout_sec = 120`)
+	}
+	if !keys["default_tools_approval_mode"] {
+		out = append(out, `default_tools_approval_mode = "approve"`)
+	}
+	return out
+}
+
+func mcpServerSectionName(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "[mcp_servers.") || !strings.HasSuffix(trimmed, "]") {
+		return "", false
+	}
+	name := strings.TrimSuffix(strings.TrimPrefix(trimmed, "[mcp_servers."), "]")
+	if name == "" || strings.Contains(name, ".") {
+		return "", false
+	}
+	return name, true
+}
+
+func isTOMLSectionHeader(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	return strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")
+}
+
+func tomlAssignment(line string) (string, string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return "", "", false
+	}
+	idx := strings.Index(trimmed, "=")
+	if idx <= 0 {
+		return "", "", false
+	}
+	return strings.TrimSpace(trimmed[:idx]), strings.TrimSpace(trimmed[idx+1:]), true
+}
+
+func containsArg(args []string, want string) bool {
+	for _, arg := range args {
+		if arg == want {
+			return true
+		}
+	}
+	return false
+}
+
+func containsArgWithPrefix(args []string, prefix string) bool {
+	for _, arg := range args {
+		if strings.HasPrefix(arg, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func managedChromeExecutablePath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	var patterns []string
+	switch runtime.GOOS {
+	case "darwin":
+		patterns = []string{
+			filepath.Join(home, ".cache", "ocgo-browser", "chrome", "mac-*", "chrome-mac*", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing"),
+		}
+	case "windows":
+		patterns = []string{
+			filepath.Join(home, ".cache", "ocgo-browser", "chrome", "win*", "chrome-win*", "chrome.exe"),
+		}
+	default:
+		patterns = []string{
+			filepath.Join(home, ".cache", "ocgo-browser", "chrome", "linux-*", "chrome-linux64", "chrome"),
+		}
+	}
+	var matches []string
+	for _, pattern := range patterns {
+		paths, _ := filepath.Glob(pattern)
+		for _, path := range paths {
+			if info, err := os.Stat(path); err == nil && !info.IsDir() {
+				matches = append(matches, path)
+			}
+		}
+	}
+	if len(matches) == 0 {
+		return ""
+	}
+	sort.Strings(matches)
+	return matches[len(matches)-1]
+}
+
+func sameDir(a, b string) bool {
+	return samePath(filepath.Clean(a), filepath.Clean(b))
+}
+
+func samePath(a, b string) bool {
+	return filepath.Clean(a) == filepath.Clean(b)
 }
 
 func stripLegacyCodexProfile(text string) string {
@@ -3552,13 +4800,13 @@ func writeCodexModelCatalog(path string) error {
 			"priority":                         i,
 			"availability_nux":                 nil,
 			"upgrade":                          nil,
-			"base_instructions":                "You are Codex, a coding agent running in a terminal-based coding assistant.",
+			"base_instructions":                meta.BaseInstructions,
 			"supports_reasoning_summaries":     meta.ReasoningSummaries,
 			"default_reasoning_summary":        meta.DefaultReasoningSummary,
-			"support_verbosity":                false,
-			"default_verbosity":                nil,
-			"apply_patch_tool_type":            nil,
-			"web_search_tool_type":             "text",
+			"support_verbosity":                meta.SupportVerbosity,
+			"default_verbosity":                meta.DefaultVerbosity,
+			"apply_patch_tool_type":            meta.ApplyPatchToolType,
+			"web_search_tool_type":             meta.WebSearchToolType,
 			"truncation_policy":                map[string]any{"mode": "tokens", "limit": 10000},
 			"supports_parallel_tool_calls":     meta.ParallelToolCalls,
 			"supports_image_detail_original":   meta.SupportsImageOriginal,
@@ -3587,7 +4835,38 @@ func writeCodexModelCatalog(path string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(b, '\n'), 0644)
+	return writeFileIfChanged(path, append(b, '\n'), 0644)
+}
+
+func writeFileIfChanged(path string, content []byte, perm os.FileMode) error {
+	existing, err := os.ReadFile(path)
+	if err == nil && bytes.Equal(existing, content) {
+		return nil
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.WriteFile(path, content, perm); err != nil {
+		if canReuseReadOnlyCodexFile(err) {
+			if _, statErr := os.Stat(path); statErr == nil {
+				fmt.Fprintf(os.Stderr, "ocgo codex config reuse: path=%s write_err=%v\n", path, err)
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func canReuseReadOnlyCodexFile(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "read-only file system") || strings.Contains(msg, "permission denied")
 }
 
 func checkCodexVersion() error {

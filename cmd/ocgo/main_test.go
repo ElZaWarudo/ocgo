@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -22,20 +23,24 @@ func TestMain(m *testing.M) {
 	old := modelMappingFile
 	oldRemoteModels := remoteModels
 	oldOfficialModels := officialModels
+	oldCodexTemplate := codexTemplate
 	modelMappingFile = func() string { return filepath.Join(dir, "model-mapping.json") }
 	remoteModels = newLazyFetcher(func() (map[string]remoteModelInfo, error) {
 		return nil, errors.New("remote model fetch disabled in tests")
 	})
 	officialModels = newLazyFetcher(func() ([]string, error) { return nil, errors.New("official model fetch disabled in tests") })
+	codexTemplate = newLazyFetcher(loadCodexModelTemplate)
 	code := m.Run()
 	modelMappingFile = old
 	remoteModels = oldRemoteModels
 	officialModels = oldOfficialModels
+	codexTemplate = oldCodexTemplate
 	_ = os.RemoveAll(dir)
 	os.Exit(code)
 }
 
 func TestWriteCodexProfile(t *testing.T) {
+	withTempHome(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.toml")
 	if err := writeCodexProfile(path, "http://127.0.0.1:3456/v1/"); err != nil {
@@ -76,6 +81,7 @@ func TestWriteCodexProfile(t *testing.T) {
 }
 
 func TestWriteCodexProfileMigratesLegacySections(t *testing.T) {
+	withTempHome(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.toml")
 	existing := "profile = \"ocgo-launch\"\nkeep = \"top\"\n\n[profiles.ocgo-launch]\nopenai_base_url = \"http://old/v1/\"\n\n[profiles.ocgo-launch.features]\nmemories = false\n\n[other]\nkey = \"value\"\n\n[model_providers.ocgo-launch]\nbase_url = \"http://old/v1/\"\n\n[model_providers.ocgo-launch.headers]\nfoo = \"bar\"\n"
@@ -106,8 +112,244 @@ func TestWriteCodexProfileMigratesLegacySections(t *testing.T) {
 	}
 }
 
+func TestWriteCodexProfileSeedsIsolatedHomeFromUserCodexConfig(t *testing.T) {
+	home := t.TempDir()
+	oldHome := os.Getenv("HOME")
+	if err := os.Setenv("HOME", home); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if oldHome == "" {
+			_ = os.Unsetenv("HOME")
+			return
+		}
+		_ = os.Setenv("HOME", oldHome)
+	})
+
+	sourcePath := filepath.Join(home, ".codex", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	source := strings.Join([]string{
+		`approvals_reviewer = "user"`,
+		`model = "gpt-5.4"`,
+		"",
+		`[mcp_servers.chrome-devtools]`,
+		`command = "npx"`,
+		`args = ["chrome-devtools-mcp@latest"]`,
+		"",
+	}, "\n")
+	if err := os.WriteFile(sourcePath, []byte(source), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(home, ".config", "ocgo", "codex-home", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCodexProfile(path, "http://127.0.0.1:3456/v1/"); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(b)
+	for _, want := range []string{
+		`approvals_reviewer = "user"`,
+		`model = "gpt-5.4"`,
+		`[mcp_servers.chrome-devtools]`,
+		`command = "npx"`,
+		`enabled = true`,
+		`startup_timeout_sec = 20`,
+		`tool_timeout_sec = 120`,
+		`default_tools_approval_mode = "approve"`,
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("missing %q in isolated config:\n%s", want, content)
+		}
+	}
+	for _, want := range []string{
+		`"-y"`,
+		`"chrome-devtools-mcp@latest"`,
+		`"--headless"`,
+		`"--isolated"`,
+		`"--chrome-arg=--no-sandbox"`,
+		`"--chrome-arg=--disable-setuid-sandbox"`,
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("missing %q in isolated config:\n%s", want, content)
+		}
+	}
+}
+
+func TestWriteCodexProfilePreservesExistingMCPTimeoutsAndEnablement(t *testing.T) {
+	home := t.TempDir()
+	oldHome := os.Getenv("HOME")
+	if err := os.Setenv("HOME", home); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if oldHome == "" {
+			_ = os.Unsetenv("HOME")
+			return
+		}
+		_ = os.Setenv("HOME", oldHome)
+	})
+
+	sourcePath := filepath.Join(home, ".codex", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	source := strings.Join([]string{
+		`[mcp_servers.chrome-devtools]`,
+		`command = "npx"`,
+		`args = ["-y", "chrome-devtools-mcp@latest"]`,
+		`enabled = false`,
+		`startup_timeout_sec = 45`,
+		`tool_timeout_sec = 300`,
+		"",
+	}, "\n")
+	if err := os.WriteFile(sourcePath, []byte(source), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(home, ".config", "ocgo", "codex-home", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCodexProfile(path, "http://127.0.0.1:3456/v1/"); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(b)
+	for _, want := range []string{
+		`enabled = false`,
+		`startup_timeout_sec = 45`,
+		`tool_timeout_sec = 300`,
+		`default_tools_approval_mode = "approve"`,
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("missing %q in isolated config:\n%s", want, content)
+		}
+	}
+	for _, want := range []string{
+		`"-y"`,
+		`"chrome-devtools-mcp@latest"`,
+		`"--headless"`,
+		`"--isolated"`,
+		`"--chrome-arg=--no-sandbox"`,
+		`"--chrome-arg=--disable-setuid-sandbox"`,
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("missing %q in isolated config:\n%s", want, content)
+		}
+	}
+}
+
+func TestWriteCodexProfileUsesManagedChromeExecutableWhenPresent(t *testing.T) {
+	home := t.TempDir()
+	oldHome := os.Getenv("HOME")
+	if err := os.Setenv("HOME", home); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if oldHome == "" {
+			_ = os.Unsetenv("HOME")
+			return
+		}
+		_ = os.Setenv("HOME", oldHome)
+	})
+
+	sourcePath := filepath.Join(home, ".codex", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(sourcePath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	source := strings.Join([]string{
+		`[mcp_servers.chrome-devtools]`,
+		`command = "npx"`,
+		`args = ["chrome-devtools-mcp@latest"]`,
+		"",
+	}, "\n")
+	if err := os.WriteFile(sourcePath, []byte(source), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	browserPath := managedChromeExecutableFixturePath(home)
+	if err := os.MkdirAll(filepath.Dir(browserPath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(browserPath, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(home, ".config", "ocgo", "codex-home", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCodexProfile(path, "http://127.0.0.1:3456/v1/"); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(b)
+	if !strings.Contains(content, `"--executablePath=`+browserPath+`"`) {
+		t.Fatalf("missing managed chrome executable in isolated config:\n%s", content)
+	}
+}
+
+func TestWriteCodexProfileSkipsRewriteWhenUnchangedAndReadOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod semantics differ on windows")
+	}
+	withTempHome(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	if err := writeCodexProfile(path, "http://127.0.0.1:3456/v1/"); err != nil {
+		t.Fatal(err)
+	}
+	profilePath := filepath.Join(dir, "ocgo-launch.config.toml")
+	if err := os.Chmod(profilePath, 0444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(dir, 0755)
+		_ = os.Chmod(path, 0644)
+		_ = os.Chmod(profilePath, 0644)
+	})
+	if err := writeCodexProfile(path, "http://127.0.0.1:3456/v1/"); err != nil {
+		t.Fatalf("unchanged read-only profile should be reusable: %v", err)
+	}
+}
+
+func managedChromeExecutableFixturePath(home string) string {
+	switch runtime.GOOS {
+	case "darwin":
+		return filepath.Join(home, ".cache", "ocgo-browser", "chrome", "mac-149.0.7827.54", "chrome-mac", "Google Chrome for Testing.app", "Contents", "MacOS", "Google Chrome for Testing")
+	case "windows":
+		return filepath.Join(home, ".cache", "ocgo-browser", "chrome", "win64-149.0.7827.54", "chrome-win64", "chrome.exe")
+	default:
+		return filepath.Join(home, ".cache", "ocgo-browser", "chrome", "linux-149.0.7827.54", "chrome-linux64", "chrome")
+	}
+}
+
 func TestWriteCodexModelCatalog(t *testing.T) {
 	withTempModelMappingFile(t, filepath.Join(t.TempDir(), "model-mapping.json"))
+	withTempHome(t)
 	path := filepath.Join(t.TempDir(), "ocgo-models.json")
 	if err := writeCodexModelCatalog(path); err != nil {
 		t.Fatal(err)
@@ -161,6 +403,265 @@ func TestWriteCodexModelCatalog(t *testing.T) {
 	}
 	if got := qwen["supports_search_tool"]; got != true {
 		t.Fatalf("qwen3.7-max supports_search_tool = %v, want true", got)
+	}
+	if got := qwen["apply_patch_tool_type"]; got != "freeform" {
+		t.Fatalf("qwen3.7-max apply_patch_tool_type = %v, want freeform", got)
+	}
+}
+
+func TestWriteCodexModelCatalogUsesOfficialTemplateMetadata(t *testing.T) {
+	withTempModelMappingFile(t, filepath.Join(t.TempDir(), "model-mapping.json"))
+	home := t.TempDir()
+	oldHome := os.Getenv("HOME")
+	if err := os.Setenv("HOME", home); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if oldHome == "" {
+			_ = os.Unsetenv("HOME")
+			return
+		}
+		_ = os.Setenv("HOME", oldHome)
+	})
+	codexTemplate = newLazyFetcher(loadCodexModelTemplate)
+	t.Cleanup(func() { codexTemplate = newLazyFetcher(loadCodexModelTemplate) })
+
+	cachePath := filepath.Join(home, ".codex", "models_cache.json")
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cache := `{"models":[{"slug":"gpt-5.5","base_instructions":"You are Codex, a coding agent based on GPT-5.","supported_reasoning_levels":[{"effort":"low"}],"default_reasoning_level":"medium","supports_reasoning_summaries":true,"default_reasoning_summary":"none","support_verbosity":true,"default_verbosity":"low","supports_parallel_tool_calls":true,"web_search_tool_type":"text_and_image"}]}`
+	if err := os.WriteFile(cachePath, []byte(cache), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(t.TempDir(), "ocgo-models.json")
+	if err := writeCodexModelCatalog(path); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var catalog struct {
+		Models []map[string]any `json:"models"`
+	}
+	if err := json.Unmarshal(b, &catalog); err != nil {
+		t.Fatal(err)
+	}
+	var qwen map[string]any
+	for _, model := range catalog.Models {
+		if model["slug"] == "qwen3.7-max" {
+			qwen = model
+			break
+		}
+	}
+	if qwen == nil {
+		t.Fatal("qwen3.7-max not found in catalog")
+	}
+	gotInstructions, _ := qwen["base_instructions"].(string)
+	if !strings.Contains(gotInstructions, "You are Codex, a coding agent based on GPT-5.") {
+		t.Fatalf("qwen3.7-max base_instructions = %v", gotInstructions)
+	}
+	if !strings.Contains(gotInstructions, "Do not end your turn with a progress update") {
+		t.Fatalf("qwen3.7-max base_instructions missing persistence guard: %v", gotInstructions)
+	}
+	if got := qwen["support_verbosity"]; got != true {
+		t.Fatalf("qwen3.7-max support_verbosity = %v, want true", got)
+	}
+	if got := qwen["default_verbosity"]; got != "low" {
+		t.Fatalf("qwen3.7-max default_verbosity = %v, want low", got)
+	}
+	if got := qwen["supports_parallel_tool_calls"]; got != true {
+		t.Fatalf("qwen3.7-max supports_parallel_tool_calls = %v, want true", got)
+	}
+}
+
+func TestWriteCodexModelCatalogSkipsRewriteWhenUnchangedAndReadOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod semantics differ on windows")
+	}
+	withTempModelMappingFile(t, filepath.Join(t.TempDir(), "model-mapping.json"))
+	withTempHome(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ocgo-models.json")
+	if err := writeCodexModelCatalog(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(dir, 0755)
+		_ = os.Chmod(path, 0644)
+	})
+	if err := writeCodexModelCatalog(path); err != nil {
+		t.Fatalf("unchanged read-only catalog should be reusable: %v", err)
+	}
+}
+
+func TestWriteFileIfChangedReusesExistingFileOnReadOnlyWriteFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod semantics differ on windows")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "existing.txt")
+	if err := os.WriteFile(path, []byte("old"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(dir, 0755)
+		_ = os.Chmod(path, 0644)
+	})
+	if err := writeFileIfChanged(path, []byte("new"), 0644); err != nil {
+		t.Fatalf("existing read-only file should be reusable: %v", err)
+	}
+}
+
+func TestOpenLaunchLogWriterFallsBackWhenConfigDirReadOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod semantics differ on windows")
+	}
+	home := t.TempDir()
+	oldHome := os.Getenv("HOME")
+	if err := os.Setenv("HOME", home); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if oldHome == "" {
+			_ = os.Unsetenv("HOME")
+		} else {
+			_ = os.Setenv("HOME", oldHome)
+		}
+	})
+	cfgRoot := filepath.Join(home, ".config")
+	if err := os.MkdirAll(cfgRoot, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfgRoot, 0555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(cfgRoot, 0755) })
+	f, err := openLaunchLogWriter()
+	if err != nil {
+		t.Fatalf("expected log fallback writer: %v", err)
+	}
+	_ = f.Close()
+}
+
+func TestPortFromBaseURL(t *testing.T) {
+	port, err := portFromBaseURL("http://127.0.0.1:3456")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port != 3456 {
+		t.Fatalf("port = %d, want 3456", port)
+	}
+}
+
+func TestExistingProxyPIDUsesPIDFile(t *testing.T) {
+	withTempHome(t)
+	if err := os.MkdirAll(configDir(), 0755); err != nil {
+		t.Fatal(err)
+	}
+	pid := os.Getpid()
+	if err := os.WriteFile(pidFile(), []byte(fmt.Sprint(pid)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := existingProxyPID("http://127.0.0.1:3456")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != pid {
+		t.Fatalf("pid = %d, want %d", got, pid)
+	}
+}
+
+func TestExistingProxyPIDIgnoresStalePIDFile(t *testing.T) {
+	withTempHome(t)
+	if err := os.MkdirAll(configDir(), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pidFile(), []byte("99999999"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := existingProxyPID("http://127.0.0.1")
+	if err == nil || !strings.Contains(err.Error(), "missing port") {
+		t.Fatalf("expected missing port error after stale PID was ignored, got %v", err)
+	}
+	if _, statErr := os.Stat(pidFile()); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("stale pid file should be removed, stat err=%v", statErr)
+	}
+}
+
+func TestPrepareCodexRuntimeHomeFallsBackWhenSourceReadOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod semantics differ on windows")
+	}
+	source := t.TempDir()
+	tmpRoot := t.TempDir()
+	t.Setenv("TMPDIR", tmpRoot)
+	for name, content := range map[string]string{
+		"config.toml":                  "model = \"qwen3.7-plus\"\n",
+		"ocgo-launch.config.toml":      "openai_base_url = \"http://127.0.0.1:3456/v1/\"\nmodel_catalog_json = \"" + filepath.Join(source, "ocgo-models.json") + "\"\n",
+		"ocgo-models.json":             "{\"models\":[]}\n",
+		"session_index.jsonl":          "{\"path\":\"" + filepath.Join(source, "sessions", "a") + "\"}\n",
+		"state_5.sqlite":               "placeholder",
+		"logs_2.sqlite":                "placeholder",
+		filepath.Join("sessions", "a"): "{}\n",
+	} {
+		path := filepath.Join(source, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(source, 0555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(source, 0755) })
+	runtimeHome, err := prepareCodexRuntimeHome(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtimeHome == source {
+		t.Fatalf("expected fallback runtime home, got source home %q", runtimeHome)
+	}
+	for _, name := range []string{"config.toml", "ocgo-launch.config.toml", "ocgo-models.json", "session_index.jsonl", filepath.Join("sessions", "a")} {
+		if _, err := os.Stat(filepath.Join(runtimeHome, name)); err != nil {
+			t.Fatalf("missing %s in runtime home: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(runtimeHome, "state_5.sqlite")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state sqlite should be removed from runtime home, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(runtimeHome, "logs_2.sqlite")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("logs sqlite should be removed from runtime home, err=%v", err)
+	}
+	profile, err := os.ReadFile(filepath.Join(runtimeHome, "ocgo-launch.config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(profile), source) {
+		t.Fatalf("runtime profile should not reference source home: %s", string(profile))
+	}
+	index, err := os.ReadFile(filepath.Join(runtimeHome, "session_index.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(index), source) {
+		t.Fatalf("runtime session index should not reference source home: %s", string(index))
 	}
 }
 
@@ -263,6 +764,23 @@ func withTempModelMappingFile(t *testing.T, path string) {
 	t.Cleanup(func() { modelMappingFile = old })
 }
 
+func withTempHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	oldHome := os.Getenv("HOME")
+	if err := os.Setenv("HOME", home); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if oldHome == "" {
+			_ = os.Unsetenv("HOME")
+			return
+		}
+		_ = os.Setenv("HOME", oldHome)
+	})
+	return home
+}
+
 func withModelFetchers(t *testing.T, remote map[string]remoteModelInfo, official []string) {
 	t.Helper()
 	oldRemoteModels := remoteModels
@@ -305,8 +823,19 @@ func TestKnownModelIDsPreferOfficialThenRemoteThenFallback(t *testing.T) {
 	}
 
 	withModelFetchers(t, nil, nil)
-	if got := knownModelIDs(); len(got) == 0 || got[0] != fallbackModelIDs[0] {
+	got := knownModelIDs()
+	if len(got) == 0 || got[0] != fallbackModelIDs[0] {
 		t.Fatalf("hardcoded fallback IDs = %+v", got)
+	}
+	foundQwenPlus := false
+	for _, id := range got {
+		if id == "qwen3.7-plus" {
+			foundQwenPlus = true
+			break
+		}
+	}
+	if !foundQwenPlus {
+		t.Fatalf("fallback IDs should include qwen3.7-plus, got %v", got)
 	}
 }
 
@@ -357,6 +886,11 @@ func TestAnthropicEndpointModels(t *testing.T) {
 			t.Fatalf("%s should use Anthropic-compatible upstream", model)
 		}
 	}
+	for _, model := range []string{"qwen3.7-ultra", "qwen3.7-plus", "opencode-go/qwen3.7-ultra"} {
+		if !modelUsesAnthropicEndpoint(model) {
+			t.Fatalf("%s should use Anthropic-compatible upstream", model)
+		}
+	}
 	for _, model := range []string{"kimi-k2.6", "qwen3.6-plus", "qwen3.5-plus"} {
 		if modelUsesAnthropicEndpoint(model) {
 			t.Fatalf("%s should use OpenAI-compatible upstream", model)
@@ -367,7 +901,7 @@ func TestAnthropicEndpointModels(t *testing.T) {
 func TestChatToAnthropicForCodexModel(t *testing.T) {
 	or := responsesToChat(ResponsesRequest{Model: "qwen3.7-max", Stream: true, Input: []byte(`[{"type":"message","role":"user","content":"hello"}]`), Tools: []ResponseTool{{Type: "function", Name: "shell", Description: "run", Parameters: []byte(`{"type":"object"}`)}}})
 	ar := chatToAnthropic(or)
-	if ar.Model != "qwen3.7-max" || !ar.Stream || ar.MaxTokens == 0 {
+	if ar.Model != "qwen3.7-max" || !ar.Stream || ar.MaxTokens != defaultMaxOutputTokens {
 		t.Fatalf("bad anthropic request metadata: %+v", ar)
 	}
 	if len(ar.Messages) != 1 || ar.Messages[0].Role != "user" || string(ar.Messages[0].Content) != `"hello"` {
@@ -375,6 +909,16 @@ func TestChatToAnthropicForCodexModel(t *testing.T) {
 	}
 	if len(ar.Tools) != 1 || ar.Tools[0].Name != "shell" {
 		t.Fatalf("bad anthropic tools: %+v", ar.Tools)
+	}
+}
+
+func TestResponsesToChatDefaultsMaxTokens(t *testing.T) {
+	out := responsesToChat(ResponsesRequest{
+		Model: "deepseek-v4-flash",
+		Input: []byte(`[{"type":"message","role":"user","content":"hello"}]`),
+	})
+	if out.MaxTokens != defaultMaxOutputTokens {
+		t.Fatalf("responsesToChat max_tokens = %d, want %d", out.MaxTokens, defaultMaxOutputTokens)
 	}
 }
 
@@ -820,6 +1364,20 @@ func TestRawChatReasoningEffortPassThrough(t *testing.T) {
 	}
 }
 
+func TestRawChatReasoningEffortDeepSeekMinimalBecomesLow(t *testing.T) {
+	body, err := prepareChatBody([]byte(`{"model":"deepseek-v4-flash","reasoning_effort":"minimal","messages":[{"role":"user","content":"hello"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req map[string]any
+	if err := json.Unmarshal(body, &req); err != nil {
+		t.Fatal(err)
+	}
+	if req["reasoning_effort"] != "low" {
+		t.Fatalf("reasoning_effort = %v, want low in %s", req["reasoning_effort"], string(body))
+	}
+}
+
 func TestReasoningEffortExtraction(t *testing.T) {
 	for _, tc := range []struct {
 		raw  json.RawMessage
@@ -861,16 +1419,20 @@ func TestConvertedRequestsForwardReasoningEffort(t *testing.T) {
 	if responses.ReasoningEffort != "medium" {
 		t.Fatalf("responses reasoning effort = %q, want medium", responses.ReasoningEffort)
 	}
+	deepseek := responsesToChat(ResponsesRequest{Model: "deepseek-v4-flash", ReasoningEffort: []byte(`"minimal"`), Input: []byte(`[{"type":"message","role":"user","content":"hello"}]`)})
+	if deepseek.ReasoningEffort != "low" {
+		t.Fatalf("deepseek reasoning effort = %q, want low", deepseek.ReasoningEffort)
+	}
 }
 
 func TestConvertedRequestsDefaultMaxTokens(t *testing.T) {
 	anthropic := convertRequest(AnthropicRequest{Model: "glm-5.1", Messages: []AMessage{{Role: "user", Content: []byte(`"hello"`)}}})
-	if anthropic.MaxTokens != 4096 {
-		t.Fatalf("anthropic default max tokens = %d, want 4096", anthropic.MaxTokens)
+	if anthropic.MaxTokens != defaultMaxOutputTokens {
+		t.Fatalf("anthropic default max tokens = %d, want %d", anthropic.MaxTokens, defaultMaxOutputTokens)
 	}
 	responses := responsesToChat(ResponsesRequest{Model: "glm-5.1", Input: []byte(`"hello"`)})
-	if responses.MaxTokens != 4096 {
-		t.Fatalf("responses default max tokens = %d, want 4096", responses.MaxTokens)
+	if responses.MaxTokens != defaultMaxOutputTokens {
+		t.Fatalf("responses default max tokens = %d, want %d", responses.MaxTokens, defaultMaxOutputTokens)
 	}
 }
 
@@ -911,6 +1473,67 @@ func TestResponsesToChatWrapsRawStringToolArgumentsUsingSchema(t *testing.T) {
 	}
 	if got := out.Messages[0].ToolCalls[0].Function.Arguments; got != `{"cmd":"rtk read README.md"}` {
 		t.Fatalf("wrapped tool call arguments = %q, want cmd object", got)
+	}
+}
+
+func TestResponsesToChatExpandsNamespaceToolsAndPreservesNamespaceHistory(t *testing.T) {
+	out := responsesToChat(ResponsesRequest{
+		Model: "qwen3.7-plus",
+		Input: []byte(`[
+			{"type":"function_call","call_id":"call_1","name":"take_snapshot","namespace":"mcp__chrome_devtools","arguments":"{}"},
+			{"type":"function_call_output","call_id":"call_1","output":"ok"}
+		]`),
+		Tools: []ResponseTool{
+			{
+				Type: "namespace",
+				Name: "mcp__chrome_devtools",
+				Tools: []ResponseTool{
+					{Type: "function", Name: "take_snapshot", Parameters: []byte(`{"type":"object","properties":{}}`)},
+					{Type: "function", Name: "new_page", Parameters: []byte(`{"type":"object","properties":{"url":{"type":"string"}}}`)},
+				},
+			},
+		},
+	})
+	if len(out.Tools) != 2 {
+		t.Fatalf("expected expanded namespace tools, got %+v", out.Tools)
+	}
+	if got := out.Tools[0].Function.Name; got != "take_snapshot" {
+		t.Fatalf("first expanded tool name = %q, want take_snapshot", got)
+	}
+	if got := out.Messages[0].ToolCalls[0].Function.Name; got != "take_snapshot" {
+		t.Fatalf("history tool call name = %q, want take_snapshot", got)
+	}
+	route, ok := out.ResponseToolRoutes["take_snapshot"]
+	if !ok || route.Namespace != "mcp__chrome_devtools" || route.Name != "take_snapshot" {
+		t.Fatalf("missing namespace route: %+v", out.ResponseToolRoutes)
+	}
+}
+
+func TestResponsesToChatAliasesConflictingNamespaceToolNames(t *testing.T) {
+	out := responsesToChat(ResponsesRequest{
+		Model: "qwen3.7-plus",
+		Tools: []ResponseTool{
+			{Type: "function", Name: "take_snapshot", Parameters: []byte(`{"type":"object","properties":{}}`)},
+			{
+				Type: "namespace",
+				Name: "mcp__chrome_devtools",
+				Tools: []ResponseTool{
+					{Type: "function", Name: "take_snapshot", Parameters: []byte(`{"type":"object","properties":{}}`)},
+				},
+			},
+		},
+	})
+	if len(out.Tools) != 2 {
+		t.Fatalf("expected two tools, got %+v", out.Tools)
+	}
+	if got := out.Tools[0].Function.Name; got != "take_snapshot" {
+		t.Fatalf("plain tool name = %q, want take_snapshot", got)
+	}
+	if got := out.Tools[1].Function.Name; got != "mcp__chrome_devtools__take_snapshot" {
+		t.Fatalf("namespaced alias = %q, want prefixed alias", got)
+	}
+	if got := out.ResponseToolAliases[responseToolKey("mcp__chrome_devtools", "take_snapshot")]; got != "mcp__chrome_devtools__take_snapshot" {
+		t.Fatalf("bad namespace alias map: %+v", out.ResponseToolAliases)
 	}
 }
 
@@ -1041,7 +1664,7 @@ func TestWriteAnthropicResponseIncludesUsage(t *testing.T) {
 func TestWriteResponsesResponseIncludesUsage(t *testing.T) {
 	body := strings.NewReader(`{"choices":[{"message":{"content":"done"}}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10,"input_tokens_details":{"cached_tokens":2}}}`)
 	w := httptest.NewRecorder()
-	writeResponsesResponse(w, body, "kimi-k2.6")
+	writeResponsesResponse(w, body, "kimi-k2.6", nil)
 	var out map[string]any
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
@@ -1062,7 +1685,7 @@ func TestWriteResponsesResponseIncludesUsage(t *testing.T) {
 func TestWriteResponsesResponseDropsMalformedToolCalls(t *testing.T) {
 	body := strings.NewReader(`{"choices":[{"message":{"content":"","tool_calls":[{"id":"call_bad","type":"function","function":{"name":"exec_command","arguments":"{\"cmd\":\"cat > file"}}]}}]}`)
 	w := httptest.NewRecorder()
-	writeResponsesResponse(w, body, "qwen3.7-plus")
+	writeResponsesResponse(w, body, "qwen3.7-plus", nil)
 	var out struct {
 		Output []struct {
 			Type    string `json:"type"`
@@ -1080,6 +1703,27 @@ func TestWriteResponsesResponseDropsMalformedToolCalls(t *testing.T) {
 	}
 	if !strings.Contains(out.Output[0].Content[0].Text, "ocgo dropped a malformed upstream tool call") {
 		t.Fatalf("missing malformed tool warning in %+v", out.Output)
+	}
+}
+
+func TestWriteResponsesResponseIncludesNamespaceForMappedToolCalls(t *testing.T) {
+	body := strings.NewReader(`{"choices":[{"message":{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"take_snapshot","arguments":"{}"}}]}}]}`)
+	w := httptest.NewRecorder()
+	writeResponsesResponse(w, body, "qwen3.7-plus", map[string]responseToolRoute{
+		"take_snapshot": {Name: "take_snapshot", Namespace: "mcp__chrome_devtools"},
+	})
+	var out struct {
+		Output []struct {
+			Type      string `json:"type"`
+			Name      string `json:"name"`
+			Namespace string `json:"namespace"`
+		} `json:"output"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Output) != 1 || out.Output[0].Namespace != "mcp__chrome_devtools" || out.Output[0].Name != "take_snapshot" {
+		t.Fatalf("missing namespace in output: %+v", out.Output)
 	}
 }
 
@@ -1118,7 +1762,7 @@ func TestStreamResponsesIncludesCompletedUsage(t *testing.T) {
 		``,
 	}, "\n\n"))
 	w := httptest.NewRecorder()
-	streamResponses(w, body, "kimi-k2.6")
+	streamResponses(w, body, "kimi-k2.6", nil)
 	out := w.Body.String()
 	for _, want := range []string{`event: response.completed`, `"input_tokens":7`, `"output_tokens":3`, `"total_tokens":10`} {
 		if !strings.Contains(out, want) {
@@ -1135,7 +1779,7 @@ func TestStreamResponsesHandlesLargeSSEChunks(t *testing.T) {
 		``,
 	}, "\n\n"))
 	w := httptest.NewRecorder()
-	streamResponses(w, body, "kimi-k2.6")
+	streamResponses(w, body, "kimi-k2.6", nil)
 	out := w.Body.String()
 	for _, want := range []string{`event: response.output_text.done`, `"text":"` + large[:64], large[len(large)-64:] + `"`, `event: response.completed`} {
 		if !strings.Contains(out, want) {
@@ -1185,7 +1829,7 @@ func TestStreamResponsesForwardsToolCalls(t *testing.T) {
 		``,
 	}, "\n\n"))
 	w := httptest.NewRecorder()
-	streamResponses(w, body, "deepseek-v4-flash")
+	streamResponses(w, body, "deepseek-v4-flash", nil)
 	out := w.Body.String()
 	for _, want := range []string{
 		"event: response.output_item.added",
@@ -1208,6 +1852,23 @@ func TestStreamResponsesForwardsToolCalls(t *testing.T) {
 	}
 }
 
+func TestStreamResponsesIncludesNamespaceForMappedToolCalls(t *testing.T) {
+	body := strings.NewReader(strings.Join([]string{
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"take_snapshot","arguments":"{"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]}}]}`,
+		`data: [DONE]`,
+		``,
+	}, "\n\n"))
+	w := httptest.NewRecorder()
+	streamResponses(w, body, "qwen3.7-plus", map[string]responseToolRoute{
+		"take_snapshot": {Name: "take_snapshot", Namespace: "mcp__chrome_devtools"},
+	})
+	out := w.Body.String()
+	if !strings.Contains(out, `"namespace":"mcp__chrome_devtools"`) {
+		t.Fatalf("missing namespace in streamed response:\n%s", out)
+	}
+}
+
 func TestStreamResponsesDropsMalformedToolCallsAndEmitsWarning(t *testing.T) {
 	reasoningContentCache.Lock()
 	reasoningContentCache.byCallID = map[string]string{}
@@ -1218,7 +1879,7 @@ func TestStreamResponsesDropsMalformedToolCallsAndEmitsWarning(t *testing.T) {
 		``,
 	}, "\n\n"))
 	w := httptest.NewRecorder()
-	streamResponses(w, body, "qwen3.7-plus")
+	streamResponses(w, body, "qwen3.7-plus", nil)
 	out := w.Body.String()
 	if strings.Contains(out, `"type":"function_call"`) {
 		t.Fatalf("malformed tool call should not be forwarded:\n%s", out)
@@ -1228,6 +1889,114 @@ func TestStreamResponsesDropsMalformedToolCallsAndEmitsWarning(t *testing.T) {
 	}
 	if !strings.Contains(out, "event: response.completed") {
 		t.Fatalf("stream should still complete:\n%s", out)
+	}
+}
+
+func TestStreamResponsesEmitsFailureOnScannerError(t *testing.T) {
+	large := strings.Repeat("a", maxSSEScanTokenSize+256)
+	body := strings.NewReader("data: " + large + "\n\n")
+	w := httptest.NewRecorder()
+	streamResponses(w, body, "qwen3.7-plus", nil)
+	out := w.Body.String()
+	if !strings.Contains(out, "event: response.failed") {
+		t.Fatalf("missing response.failed event:\n%s", out)
+	}
+	if strings.Contains(out, "event: response.completed") {
+		t.Fatalf("stream must not complete after scanner error:\n%s", out)
+	}
+	if !strings.Contains(out, "stream chunk exceeded") {
+		t.Fatalf("missing scanner error detail:\n%s", out)
+	}
+}
+
+func TestStreamResponsesFromAnthropicEmitsFailureOnScannerError(t *testing.T) {
+	large := strings.Repeat("a", maxSSEScanTokenSize+256)
+	body := strings.NewReader("data: " + large + "\n\n")
+	w := httptest.NewRecorder()
+	streamResponsesFromAnthropic(w, body, "qwen3.7-max", nil)
+	out := w.Body.String()
+	if !strings.Contains(out, "event: response.failed") {
+		t.Fatalf("missing response.failed event:\n%s", out)
+	}
+	if strings.Contains(out, "event: response.completed") {
+		t.Fatalf("stream must not complete after scanner error:\n%s", out)
+	}
+	if !strings.Contains(out, "stream chunk exceeded") {
+		t.Fatalf("missing scanner error detail:\n%s", out)
+	}
+}
+
+func TestStreamResponsesWithRecoveryRetriesBeforeVisibleOutput(t *testing.T) {
+	attempts := 0
+	w := httptest.NewRecorder()
+	streamResponsesWithRecovery(w, "qwen3.7-plus", nil, json.RawMessage(`{"model":"qwen3.7-plus","stream":true}`), func() (*http.Response, error) {
+		attempts++
+		if attempts == 1 {
+			large := strings.Repeat("a", maxSSEScanTokenSize+256)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("data: " + large + "\n\n")), Header: make(http.Header)}, nil
+		}
+		body := strings.NewReader(strings.Join([]string{
+			`data: {"choices":[{"delta":{"content":"recovered"}}]}`,
+			`data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}`,
+			`data: [DONE]`,
+			``,
+		}, "\n\n"))
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(body), Header: make(http.Header)}, nil
+	})
+	out := w.Body.String()
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts)
+	}
+	if strings.Contains(out, "event: response.failed") {
+		t.Fatalf("recovered stream must not fail:\n%s", out)
+	}
+	for _, want := range []string{"event: response.completed", `recovered`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestStreamResponsesWithRecoveryPersistsCheckpointAfterFinalFailure(t *testing.T) {
+	withTempHome(t)
+	w := httptest.NewRecorder()
+	streamResponsesWithRecovery(w, "qwen3.7-plus", nil, json.RawMessage(`{"model":"qwen3.7-plus","stream":true}`), func() (*http.Response, error) {
+		large := strings.Repeat("a", maxSSEScanTokenSize+256)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("data: " + large + "\n\n")), Header: make(http.Header)}, nil
+	})
+	out := w.Body.String()
+	if !strings.Contains(out, "event: response.failed") {
+		t.Fatalf("missing response.failed event:\n%s", out)
+	}
+	if !strings.Contains(out, "recovery_id=resp-") {
+		t.Fatalf("missing recovery id in failure:\n%s", out)
+	}
+	entries, err := os.ReadDir(recoveryDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("recovery entries = %d, want 1", len(entries))
+	}
+}
+
+func TestStreamResponsesWithRecoveryRetriesFetchErrorBeforeFailure(t *testing.T) {
+	withTempHome(t)
+	attempts := 0
+	w := httptest.NewRecorder()
+	streamResponsesWithRecovery(w, "qwen3.7-plus", nil, json.RawMessage(`{"model":"qwen3.7-plus","stream":true}`), func() (*http.Response, error) {
+		attempts++
+		return nil, io.EOF
+	})
+	out := w.Body.String()
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts)
+	}
+	if !strings.Contains(out, "event: response.failed") {
+		t.Fatalf("missing response.failed event:\n%s", out)
+	}
+	if !strings.Contains(out, "recovery_id=resp-") {
+		t.Fatalf("missing recovery id in failure:\n%s", out)
 	}
 }
 
